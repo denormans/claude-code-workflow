@@ -9,6 +9,13 @@ const sessionFlag = {
   optional: true as const,
 }
 
+const agentFlag = {
+  kind: 'parsed' as const,
+  parse: parseNonBlankString('--agent'),
+  brief: "In-process teammate's agent id: use that teammate's own marker, not the session's",
+  optional: true as const,
+}
+
 const recordEntryCommand = buildCommand({
   docs: {
     brief:
@@ -29,25 +36,26 @@ const recordEntryCommand = buildCommand({
         optional: true,
       },
       session: sessionFlag,
+      agent: agentFlag,
     },
     positional: { kind: 'tuple', parameters: [] },
   },
-  func(flags: { phase: string; key?: string; session?: string }) {
-    runRecordEntry(flags.phase, flags.key, flags.session)
+  func(flags: { phase: string; key?: string; session?: string; agent?: string }) {
+    runRecordEntry(flags.phase, flags.key, flags.session, flags.agent)
   },
 })
 
 const checkCommand = buildCommand({
   docs: {
     brief:
-      'Exit 0 if a workflow or bypass is recorded for this session; exit 3 otherwise (used by the edit gate)',
+      'Exit 0 if a workflow or bypass is recorded for this session, or with --agent, if that agent has its own marker; exit 3 otherwise (used by the edit gate)',
   },
   parameters: {
-    flags: { session: sessionFlag },
+    flags: { session: sessionFlag, agent: agentFlag },
     positional: { kind: 'tuple', parameters: [] },
   },
-  func(flags: { session?: string }) {
-    runCheck(flags.session)
+  func(flags: { session?: string; agent?: string }) {
+    runCheck(flags.session, flags.agent)
   },
 })
 

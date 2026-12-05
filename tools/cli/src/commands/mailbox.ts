@@ -56,7 +56,7 @@ const stopGateCommand = buildCommand({
 const teammatesCommand = buildCommand({
   docs: {
     brief:
-      "Print this session's teammates as JSON — pid null means no process (dead) — plus orphan teammate processes that left the roster; after the harness removes the team, the roster last seen, with dissolved: true",
+      "Print this session's teammates as JSON — pid null means no process — plus orphan teammate processes that are not in the roster; dissolved: true means the team's config is gone and the roster is the one last saved for this session",
   },
   parameters: { flags: { session: sessionFlag }, positional: { kind: 'tuple', parameters: [] } },
   func(flags: { session?: string }) {

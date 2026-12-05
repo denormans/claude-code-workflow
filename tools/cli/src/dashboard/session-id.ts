@@ -235,7 +235,7 @@ const describeNodes = (nodes: RegistryNode[]): string =>
 // `findBoardNodeFor` (the other board-fetch-and-match helper, shared by status.ts and item.ts):
 // that one returns a single matched node for "the board node for this session id"; both callers
 // here (resolveViaBoard, isLiveBoardNode) need the full filtered node LIST to search over their
-// own predicate (root + active, or id + active) — a single-node contract doesn't fit either.
+// own predicate (an open root, or id + active) — a single-node contract doesn't fit either.
 // `bin`, when passed, is used as-is (including null, meaning "known unreachable, don't probe
 // again") instead of resolving fresh — the caller already resolved it once and needs that same
 // answer to drive both this call and its own message selection (invoke.ts's own contract: two
@@ -251,9 +251,17 @@ const fetchBoardNodes = (
   return parsed.ok ? parsed.nodes : null
 }
 
-// Resolve this session's active ROOT → internal id via the board (FLOW-190: the root's external
+// A root is open while the board still takes items on it: active or paused. The board refuses an
+// item only on an ended or closed session (ai-review-tool `requireOpenSession`), and resumes a
+// paused one when an item lands on it, so a paused root is this session's node, not a missing one.
+// An ended or closed root is over: a session whose root has ended gets a new node.
+const isOpenRootOf = (node: BoardNode, rawId: string): boolean =>
+  isRootExternalId(node.externalId, rawId) &&
+  (node.lifecycle === 'active' || node.lifecycle === 'paused')
+
+// Resolve this session's open ROOT → internal id via the board (FLOW-190: the root's external
 // id is `rawId` for a legacy node or `rawId_<suffix>` for a minted one, never a keyed child). Never
-// returns an external id. Requires the matched root to be genuinely active — an ended/closed root
+// returns an external id. The matched root must be open (`isOpenRootOf`): an ended or closed root
 // must not be silently resolved as if it were still live, sending a mutation to a session that is
 // no longer open.
 const resolveViaBoard = (
@@ -262,23 +270,20 @@ const resolveViaBoard = (
 ): string | null => {
   const nodes = fetchBoardNodes(rawId, bin)
   if (nodes === null) return null
-  const root = nodes.find((n) => isRootExternalId(n.externalId, rawId) && n.lifecycle === 'active')
+  const root = nodes.find((n) => isOpenRootOf(n, rawId))
   return root ? root.id : null
 }
 
 export type BoardRootPresence = 'present' | 'absent' | 'unknown'
 
-// Like resolveViaBoard, but tells "the board has no active root for this session" apart from "the
+// Like resolveViaBoard, but tells "the board has no open root for this session" apart from "the
 // board could not be read" (unreachable, `session list` failed, or its output did not parse).
 export const boardRootPresence = (rawId: string, bin: string | null): BoardRootPresence => {
   const nodes = fetchBoardNodes(rawId, bin)
   if (nodes === null) {
     return 'unknown'
   }
-  const hasActiveRoot = nodes.some(
-    (n) => isRootExternalId(n.externalId, rawId) && n.lifecycle === 'active'
-  )
-  return hasActiveRoot ? 'present' : 'absent'
+  return nodes.some((n) => isOpenRootOf(n, rawId)) ? 'present' : 'absent'
 }
 
 // Is `id` a board node belonging to THIS session (fetchBoardNodes already scopes to rawId's own

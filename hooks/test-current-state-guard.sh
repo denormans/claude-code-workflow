@@ -155,6 +155,24 @@ expect "Read of a repo's own .claude directory" allowed "$(read_call repo/src/.c
 expect "no jq, other agent: allowed" allowed "$(read_call docs/plans/2026-01-01-x-1-prd.md workflow:researcher)" "$TMP/nojq"
 expect "no jq, main session reads the agent's own file" allowed "$(read_call repo/src/a.ts '' | jq -c '.tool_input.file_path = "agents/current-state-researcher.md"')" "$TMP/nojq"
 
+# --- In-process teammates: the role decides, never the name (FLOW-484) ----------------------------
+META_DIR="$TMP/session/subagents"
+mkdir -p "$META_DIR"
+jq -n --arg role "workflow:$GUARDED" '{taskKind: "in_process_teammate", name: "digger",
+  agentType: "digger", spawnedAgentType: $role}' > "$META_DIR/agent-adigger-0123456789abcdef.meta.json"
+jq -n --arg name "$GUARDED" '{taskKind: "in_process_teammate", name: $name, agentType: $name,
+  spawnedAgentType: "workflow:researcher"}' > "$META_DIR/agent-a$GUARDED-0123456789abcdef.meta.json"
+teammate_read() {
+  read_call docs/plans/2026-01-01-x-1-prd.md "$1" \
+    | jq -c --arg id "$2" --arg t "$TMP/session.jsonl" '.agent_id = $id | .transcript_path = $t'
+}
+expect "a teammate whose role is the researcher is guarded, whatever its name" refused \
+  "$(teammate_read digger adigger-0123456789abcdef)"
+expect "a teammate named after the researcher with another role is not" allowed \
+  "$(teammate_read "$GUARDED" "a$GUARDED-0123456789abcdef")"
+expect "an agent that can't be identified is still guarded by its agent_type" refused \
+  "$(teammate_read "$GUARDED" anobody-0123456789abcdef)"
+
 if [[ -n "${CASE_FILTER:-}" && $((PASS + FAIL)) -eq 0 ]]; then
   echo "FAIL: no case matches CASE_FILTER=$CASE_FILTER"
   exit 1

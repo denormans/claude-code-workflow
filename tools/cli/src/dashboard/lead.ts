@@ -1,4 +1,4 @@
-import { parseTeammateArgv, readPsOutput } from '../process-table.ts'
+import { parseTeammateArgv, readProcessStart, readPsOutput } from '../process-table.ts'
 
 // A teammate's Claude process is launched with the session id of the lead that spawned it on its
 // command line (`--parent-session-id`). Whatever this CLI is run by inside a teammate session (the
@@ -7,6 +7,8 @@ import { parseTeammateArgv, readPsOutput } from '../process-table.ts'
 // follow the lead into a later session id.
 
 const SESSION_ID_SHAPE = /^[A-Za-z0-9_-]+$/
+// The executable is `claude`, or a versioned install at `…/claude/versions/<version>`.
+const CLAUDE_COMMAND = /^(?:\S*\/)?claude(?:\s|$)|^\S*\/claude\/versions\/\S+/
 
 export interface ProcessRow {
   pid: number
@@ -18,6 +20,11 @@ export interface TeammateIdentity {
   leadSessionId: string
   label: string
   pid: number
+}
+
+export interface ClaudeProcess {
+  pid: number
+  startedAt: number
 }
 
 // null when the process table could not be read, which is not the same as having no lead.
@@ -34,6 +41,25 @@ export const resolveTeammateIdentity = (rawId: string): TeammateIdentity | undef
   return rows === null ? null : findTeammateIdentity(rows, process.pid, rawId)
 }
 
+// The Claude process this CLI runs under: the nearest ancestor running the `claude` executable, so a
+// `claude` started from another session's shell finds itself and not that session. undefined when
+// there is no such ancestor, null when the process table or that ancestor's start time could not be
+// read.
+export const resolveClaudeProcess = (): ClaudeProcess | undefined | null => {
+  const rows = readProcessRows()
+  if (rows === null) {
+    return null
+  }
+
+  const pid = findClaudePid(rows, process.pid)
+  if (pid === undefined) {
+    return undefined
+  }
+
+  const startedAt = readProcessStart(pid)
+  return startedAt === null ? null : { pid, startedAt }
+}
+
 // Exported for the unit test, which hands it a process table rather than a real one.
 export const findLeadSessionId = (rows: ProcessRow[], startPid: number): string | undefined =>
   findTeammateAncestor(rows, startPid)?.leadSessionId
@@ -47,6 +73,10 @@ export const findTeammateIdentity = (
   const ancestor = findTeammateAncestor(rows, startPid)
   return ancestor !== undefined && ancestor.leadSessionId !== rawId ? ancestor : undefined
 }
+
+// Exported for the unit test.
+export const findClaudePid = (rows: ProcessRow[], startPid: number): number | undefined =>
+  ancestorsOf(rows, startPid).find((row) => CLAUDE_COMMAND.test(row.command))?.pid
 
 // Exported for the unit test.
 export const parseProcessTable = (psOutput: string): ProcessRow[] =>
@@ -70,11 +100,7 @@ const findTeammateAncestor = (
   rows: ProcessRow[],
   startPid: number
 ): TeammateIdentity | undefined => {
-  const byPid = new Map(rows.map((row) => [row.pid, row]))
-  const visited = new Set<number>()
-  let row = byPid.get(startPid)
-  while (row !== undefined && !visited.has(row.pid)) {
-    visited.add(row.pid)
+  for (const row of ancestorsOf(rows, startPid)) {
     const argv = parseTeammateArgv(row.command)
     const lead = teammateLeadId(row.command)
     if (argv !== undefined && lead !== undefined) {
@@ -84,8 +110,6 @@ const findTeammateAncestor = (
         pid: row.pid,
       }
     }
-
-    row = byPid.get(row.ppid)
   }
 
   return undefined
@@ -94,4 +118,17 @@ const findTeammateAncestor = (
 const teammateLeadId = (command: string): string | undefined => {
   const lead = parseTeammateArgv(command)?.parentSessionId
   return lead !== undefined && SESSION_ID_SHAPE.test(lead) ? lead : undefined
+}
+
+// `startPid`'s row, then each parent's in turn. A cycle in the table ends the walk.
+const ancestorsOf = (rows: ProcessRow[], startPid: number): ProcessRow[] => {
+  const byPid = new Map(rows.map((row) => [row.pid, row]))
+  const chain = new Set<ProcessRow>()
+  let row = byPid.get(startPid)
+  while (row !== undefined && !chain.has(row)) {
+    chain.add(row)
+    row = byPid.get(row.ppid)
+  }
+
+  return [...chain]
 }

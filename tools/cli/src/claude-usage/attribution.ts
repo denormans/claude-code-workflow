@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { agentMarkerName } from '../workflow-state/state.ts'
 
 // Roles come from the `agent_type` on the spawning session's teammate_spawned record — NOT from
 // `~/.claude/teams/<session-id>/config.json`, whose `members` list is live team membership (it
@@ -79,27 +80,40 @@ export const createAttributionIndex = (): AttributionIndex => ({
   spawnRecordsByAgentId: new Map(),
 })
 
+// `inProcessAgentId` is set when the response came from an in-process teammate's own transcript, or
+// from a sub-agent that teammate spawned. Such a teammate shares its lead's session id, so the
+// session id alone would attribute its usage to the lead. The agent id is the teammate's
+// `agent_id`: the id its `teammate_spawned` record is indexed under and the
+// transcript file's stem after `agent-`.
 export const attributeSession = (
   rawSessionId: string,
   index: AttributionIndex,
-  claudeDir: string
+  claudeDir: string,
+  inProcessAgentId?: string
 ): Attribution => {
-  const role = resolveRole(rawSessionId, index)
-  const ticket = resolveTicket(rawSessionId, index, claudeDir)
+  const role = resolveRole(rawSessionId, index, inProcessAgentId)
+  const ticket = resolveTicket(rawSessionId, index, claudeDir, inProcessAgentId)
   return { ...role, ...ticket }
 }
 
-const resolveRole = (rawSessionId: string, index: AttributionIndex): { role: Role } => {
-  const agentId = index.agentIdBySession.get(rawSessionId)
+const resolveRole = (
+  rawSessionId: string,
+  index: AttributionIndex,
+  inProcessAgentId: string | undefined
+): { role: Role } => {
+  const agentId = inProcessAgentId ?? index.agentIdBySession.get(rawSessionId)
   const agentType = agentId === undefined ? undefined : index.agentTypeByAgentId.get(agentId)
   // Both agent types are the implementer ROLE. `workflow:advanced-implementer` was retired in
   // FLOW-330, but this resolver reads historical transcripts, which carry whatever agent type ran
   // at the time — tickets worked between 2026-09-05 and that removal can carry spawn records
   // naming it. Dropping the clause would not clean anything up; it would move those tickets' real
   // implementer tokens into `other` and silently zero their Implementer column.
-  if (agentType === 'workflow:implementer' || agentType === 'workflow:advanced-implementer')
+  if (agentType === 'workflow:implementer' || agentType === 'workflow:advanced-implementer') {
     return { role: 'implementer' }
-  if (agentType === 'workflow:senior-engineer') return { role: 'senior-engineer' }
+  }
+  if (agentType === 'workflow:senior-engineer') {
+    return { role: 'senior-engineer' }
+  }
   // `other` can't tell apart two distinct states: a discarded parent-collision disagreement (no
   // entry in agentTypeByAgentId at all — see indexSpawnedTeammate) and a recognized agentId whose
   // agent_type this resolver just doesn't map to a role — both land here the same way. The second
@@ -107,37 +121,50 @@ const resolveRole = (rawSessionId: string, index: AttributionIndex): { role: Rol
   // carries `agent_type: 'general-purpose'` in the 2026-08-24 corpus (out of 530 spawn records
   // indexed) and resolves to `other` on that basis alone, no collision involved. A jump in `other`
   // doesn't say which of the two moved.
-  if (agentId !== undefined) return { role: 'other' }
+  if (agentId !== undefined) {
+    return { role: 'other' }
+  }
   return { role: index.leadSessions.has(rawSessionId) ? 'team-lead' : 'solo' }
 }
 
+// An in-process teammate's tier 1 is its own marker, never the lead's workflow file: the lead's
+// ticket is what tier 3 inherits only when the teammate recorded none of its own.
 const resolveTicket = (
   rawSessionId: string,
   index: AttributionIndex,
-  claudeDir: string
+  claudeDir: string,
+  inProcessAgentId: string | undefined
 ): { ticket?: string; ticketSource?: TicketSource; recordedNonTicket?: boolean } => {
-  const own = readWorkflowStateTicket(claudeDir, rawSessionId)
-  if (own !== undefined && 'ticket' in own)
+  const own =
+    inProcessAgentId === undefined
+      ? readWorkflowStateTicket(claudeDir, rawSessionId)
+      : readAgentMarkerTicket(claudeDir, rawSessionId, inProcessAgentId)
+  if (own !== undefined && 'ticket' in own) {
     return { ticket: own.ticket, ticketSource: 'workflow-state' }
+  }
 
-  const agentId = index.agentIdBySession.get(rawSessionId)
+  const agentId = inProcessAgentId ?? index.agentIdBySession.get(rawSessionId)
   let inherited: WorkflowStateLookup
   if (agentId !== undefined) {
     const fromPrompt = index.ticketByAgentId.get(agentId)
-    if (fromPrompt !== undefined) return { ticket: fromPrompt, ticketSource: 'spawn-prompt' }
+    if (fromPrompt !== undefined) {
+      return { ticket: fromPrompt, ticketSource: 'spawn-prompt' }
+    }
 
     const parent = index.parentSessionByAgentId.get(agentId)
     inherited = parent === undefined ? undefined : readWorkflowStateTicket(claudeDir, parent)
-    if (inherited !== undefined && 'ticket' in inherited)
+    if (inherited !== undefined && 'ticket' in inherited) {
       return { ticket: inherited.ticket, ticketSource: 'inherited' }
+    }
   }
 
   const fromBranch = index.branchTicketBySession.get(rawSessionId)
   // Only accept a branch ticket whose project key was observed on a real ticket elsewhere.
   // fromBranch, once set, is always TICKET_TOKEN-shaped and so always contains a '-'; the split
   // never yields an empty first segment to fall back for.
-  if (fromBranch !== undefined && index.projectKeys.has(fromBranch.split('-')[0]))
+  if (fromBranch !== undefined && index.projectKeys.has(fromBranch.split('-')[0])) {
     return { ticket: fromBranch, ticketSource: 'git-branch' }
+  }
 
   const recordedNonTicket =
     (own !== undefined && 'shapeless' in own) ||
@@ -168,13 +195,17 @@ export const indexSpawnedTeammate = (
   sessionId: string
 ): void => {
   const record = result as Record<string, unknown>
-  if (record.status !== 'teammate_spawned') return
+  if (record.status !== 'teammate_spawned') {
+    return
+  }
   index.leadSessions.add(sessionId)
 
   const agentId =
     (typeof record.agent_id === 'string' && record.agent_id) ||
     (typeof record.teammate_id === 'string' && record.teammate_id)
-  if (!agentId) return
+  if (!agentId) {
+    return
+  }
 
   const agentType = typeof record.agent_type === 'string' ? record.agent_type : undefined
   const matched = typeof record.prompt === 'string' ? SPAWN_PROMPT_TICKET.exec(record.prompt) : null
@@ -252,8 +283,11 @@ const setAgreedValue = (
   values: ReadonlySet<string>
 ): void => {
   const [value] = values
-  if (values.size === 1 && suppliedByParents.size === parents.size) map.set(agentId, value)
-  else map.delete(agentId)
+  if (values.size === 1 && suppliedByParents.size === parents.size) {
+    map.set(agentId, value)
+  } else {
+    map.delete(agentId)
+  }
 }
 
 // Shared with main.ts's own parent-session rollup (a separate parents/ambiguous pair, not this
@@ -280,16 +314,21 @@ export const indexGitBranch = (
   branch: string,
   sessionId: string
 ): void => {
-  if (index.branchTicketBySession.has(sessionId)) return
+  if (index.branchTicketBySession.has(sessionId)) {
+    return
+  }
   const matched = TICKET_TOKEN.exec(branch.toUpperCase())
-  if (matched?.[1] !== undefined) index.branchTicketBySession.set(sessionId, matched[1])
+  if (matched?.[1] !== undefined) {
+    index.branchTicketBySession.set(sessionId, matched[1])
+  }
 }
 
 // Tier 4 is the only tier that reads a ticket out of free text a human typed for another purpose,
 // so it is the only one that can invent one. Gate it on the project keys the higher-confidence
-// tiers actually observed — workflow-state on disk AND the tickets parsed out of spawn prompts
-// during the scan. FLOW-242 is accepted because FLOW-238 was seen; NODE-20 is rejected because no
-// session ever recorded a NODE- ticket.
+// tiers actually observed — workflow-state on disk (each session's workflow file and its in-process
+// teammates' agent markers) AND the tickets parsed out of spawn prompts during the scan. FLOW-242
+// is accepted because FLOW-238 was seen; NODE-20 is rejected because no session ever recorded a
+// NODE- ticket.
 export const populateProjectKeys = (index: AttributionIndex, claudeDir: string): void => {
   let sessions: string[] = []
   try {
@@ -300,8 +339,13 @@ export const populateProjectKeys = (index: AttributionIndex, claudeDir: string):
   for (const session of sessions) {
     const result = readWorkflowStateTicket(claudeDir, session)
     addProjectKey(index, result !== undefined && 'ticket' in result ? result.ticket : undefined)
+    for (const ticket of readAgentMarkerTickets(claudeDir, session)) {
+      addProjectKey(index, ticket)
+    }
   }
-  for (const ticket of index.ticketByAgentId.values()) addProjectKey(index, ticket)
+  for (const ticket of index.ticketByAgentId.values()) {
+    addProjectKey(index, ticket)
+  }
 }
 
 const addProjectKey = (index: AttributionIndex, ticket: string | undefined): void => {
@@ -309,7 +353,9 @@ const addProjectKey = (index: AttributionIndex, ticket: string | undefined): voi
   // A session directory with no readable workflow file yields `undefined` here, which splits to
   // ['']. Tier 4's only reader can never look up an empty key, so admitting one changes no
   // behaviour today — it just makes `projectKeys` stop meaning what its own declaration says.
-  if (projectKey !== undefined && projectKey.length > 0) index.projectKeys.add(projectKey)
+  if (projectKey !== undefined && projectKey.length > 0) {
+    index.projectKeys.add(projectKey)
+  }
 }
 
 // A workflow-state record was found and read; either it contained a ticket-shaped token, or it
@@ -331,21 +377,67 @@ const readWorkflowStateTicket = (claudeDir: string, sessionId: string): Workflow
     return undefined
   }
   for (const entry of entries) {
-    if (!entry.startsWith('workflow-') || !entry.endsWith('.json')) continue
-    try {
-      const parsed = JSON.parse(readFileSync(join(directory, entry), 'utf-8')) as {
-        workflow?: { key?: unknown }
-      }
-      const key = parsed.workflow?.key
-      if (typeof key === 'string' && key.length > 0) {
-        const ticket = normalizeTicket(key)
-        return ticket === undefined ? { shapeless: true } : { ticket }
-      }
-    } catch {
+    if (!entry.startsWith('workflow-') || !entry.endsWith('.json')) {
       continue
+    }
+    const lookup = readMarkerTicket(join(directory, entry))
+    if (lookup !== undefined) {
+      return lookup
     }
   }
   return undefined
+}
+
+// `<claudeDir>/workflow-state/sessions/<safeSegment(sessionId)>/agent-workflow-<sha256>.json`, the
+// marker `workflow-state record-entry --agent` writes for an in-process teammate beside its lead's
+// own workflow file. The directory can hold one per teammate, so the name is computed rather than
+// matched.
+const readAgentMarkerTicket = (
+  claudeDir: string,
+  sessionId: string,
+  agentId: string
+): WorkflowStateLookup =>
+  readMarkerTicket(
+    join(claudeDir, 'workflow-state', 'sessions', safeSegment(sessionId), agentMarkerName(agentId))
+  )
+
+// The ticket in every `agent-workflow-*.json` marker of a session folder, whichever teammate wrote
+// it.
+const readAgentMarkerTickets = (claudeDir: string, sessionId: string): string[] => {
+  const directory = join(claudeDir, 'workflow-state', 'sessions', safeSegment(sessionId))
+  let entries: string[]
+  try {
+    entries = readdirSync(directory)
+  } catch {
+    return []
+  }
+
+  const tickets: string[] = []
+  for (const entry of entries) {
+    if (!entry.startsWith('agent-workflow-') || !entry.endsWith('.json')) {
+      continue
+    }
+    const lookup = readMarkerTicket(join(directory, entry))
+    if (lookup !== undefined && 'ticket' in lookup) {
+      tickets.push(lookup.ticket)
+    }
+  }
+
+  return tickets
+}
+
+const readMarkerTicket = (file: string): WorkflowStateLookup => {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf-8')) as { workflow?: { key?: unknown } }
+    const key = parsed.workflow?.key
+    if (typeof key !== 'string' || key.length === 0) {
+      return undefined
+    }
+    const ticket = normalizeTicket(key)
+    return ticket === undefined ? { shapeless: true } : { ticket }
+  } catch {
+    return undefined
+  }
 }
 
 // Mirrors only the character-sanitizing replace of safeSegment in workflow-store/store.ts, not the
@@ -367,7 +459,9 @@ const safeSegment = (value: string): string => {
   // and '..' as themselves, '' as a no-op that leaves the path at base. Each gets its own sentinel,
   // distinct from the other two, so two different escaping session ids never collapse onto the same
   // directory and recreate the collision the comment above warns about.
-  if (sanitized === '') return '_empty_'
+  if (sanitized === '') {
+    return '_empty_'
+  }
   // Length-preserving so '.' and '..' map to distinct sentinels ('_', '__'), not one shared segment.
   return sanitized === '.' || sanitized === '..' ? '_'.repeat(sanitized.length) : sanitized
 }

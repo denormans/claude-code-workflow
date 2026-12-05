@@ -21,22 +21,21 @@ const SUBAGENT_LABEL_FIELDS = ['description', 'agent_type'] as const
  * Records the caller's background wait on its own board leaves, or clears it.
  *
  * `payload` is the Stop hook's JSON text; null means clear; a payload with `recordedBefore` (an
- * ISO instant) is refused. A payload is recorded through `leadStopped`: its tasks plus each live
- * busy teammate, written under the lead's lock, cleared only when both are empty, and not written
- * at all when the lock cannot be claimed in time. A clear is `clearLeadWait`, one locked step: it
- * removes a recorded Stop older than `recordedBefore` (any Stop when there is none), so a later
- * teammate turn change does not restore the cleared tasks, and clears every own leaf without the
- * bound, which includes a teammate re-record written after the bound on top of that older Stop.
- * With no such Stop it clears each own leaf, limited to a wait recorded before `recordedBefore`
- * when one is given. A lock that cannot be claimed in time changes nothing. Only the session's own
- * leaves are
- * touched, so a caller with no leaf of its own records nothing. A teammate has one only once the
- * board holds a node it owns (permission-hold.sh nests one under its lead when it first asks for a
- * permission); until then its Stop records nothing. It deliberately omits the lead's leaves, unlike
- * a heartbeat: a teammate's wait on the lead's node would collide with the lead's own record and
- * clear. A teammate's busy turns reach its lead's record through `teammate-turns.ts`, not through
- * the payload. Every board call is quiet, because a failed record must never fail the stop or the turn
- * that triggered it.
+ * ISO instant) is refused. A payload is recorded through `leadStopped`, under the lead's lock: its
+ * tasks, or a clear while one of the lead's teammates is busy or when the payload holds no tasks,
+ * and nothing at all when the lock cannot be claimed in time. A clear is `clearLeadWait`, one
+ * locked step: it removes a recorded Stop older than `recordedBefore` (any Stop when there is
+ * none), so a later teammate turn change does not restore the cleared tasks, and clears every own
+ * leaf without the bound, which includes a teammate re-record written after the bound on top of
+ * that older Stop. With no such Stop it clears each own leaf, limited to a wait recorded before
+ * `recordedBefore` when one is given. A lock that cannot be claimed in time changes nothing. Only
+ * the session's own leaves are touched, so a caller with no leaf of its own records nothing. A
+ * teammate has one only once the board holds a node it owns (permission-hold.sh nests one under
+ * its lead when it first asks for a permission); until then its Stop records nothing. It
+ * deliberately omits the lead's leaves, unlike a heartbeat: a teammate's wait on the lead's node
+ * would collide with the lead's own record and clear. A teammate's busy turns reach its lead's
+ * record through `teammate-turns.ts`, not through the payload. Every board call is quiet, because
+ * a failed record must never fail the stop or the turn that triggered it.
  */
 export const runWait = (
   session: string | undefined,
@@ -98,14 +97,17 @@ export const backgroundTasksFromStopPayload = (payload: unknown): BackgroundTask
 }
 
 /**
- * The PRs this session watches, as board tasks: a watched PR is a wait the wake mod answers, so a
- * session parked on one is waiting on it, not idle. The label is the PR's own `owner/repo#N`.
+ * The PRs this session watches that owe the user no item, as board tasks: such a PR is a wait the
+ * wake mod answers, so a session parked on one is waiting on it, not idle. The label is the PR's
+ * own `owner/repo#N`.
  */
 export const watchedPrTasks = (rawSessionId: string): BackgroundTask[] =>
-  loadWatchedFor(rawSessionId).map((pr) => ({
-    type: WATCHED_PR_TASK_TYPE,
-    label: clip(`${pr.repo}#${pr.prNumber}`),
-  }))
+  loadWatchedFor(rawSessionId)
+    .filter(({ owedItem }) => owedItem === null)
+    .map((pr) => ({
+      type: WATCHED_PR_TASK_TYPE,
+      label: clip(`${pr.repo}#${pr.prNumber}`),
+    }))
 
 const firstLabel = (task: Record<string, unknown>): string | undefined => {
   const fields = task.type === 'subagent' ? SUBAGENT_LABEL_FIELDS : LABEL_FIELDS

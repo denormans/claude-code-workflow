@@ -395,6 +395,8 @@ const fetchPrStateWithinDeadline = (prNumber: string, repo: string): PrState => 
     : resolvePrState(prView, reviews.fetchFailed, unresolved.fetchFailed)
   return {
     ciChecks: ci.checks,
+    ciCheckEndings: ci.checkEndings,
+    ciFailureLinks: ci.failureLinks,
     ciChecksFetchFailed: ci.fetchFailed,
     stuckChecks: ci.stuckChecks,
     unreadRunChecks: ci.unreadRunChecks,
@@ -459,6 +461,13 @@ export const resolvePrState = (
 
 export interface CiChecksResult {
   checks: Record<string, string>
+  // How each failing check ended, kebab-case (`cancelled`, `timed-out`, `startup-failure`, ...),
+  // for every check that failed by ending some other way than a plain FAILURE.
+  checkEndings: Record<string, string>
+  // The links of every failing entry under each name, sorted and space-joined. A rerun starts new
+  // jobs, so a link that was not there before, under a name that is still failing, means it failed
+  // again on a new run.
+  failureLinks: Record<string, string>
   fetchFailed: boolean
   stuckChecks: StuckCheck[]
   unreadRunChecks: CheckRun[]
@@ -481,13 +490,30 @@ const execGhChecks: ChecksExecutor = (prNumber, repo) =>
     'fetchCiChecks'
   )
 
+// Every state `gh pr checks` reports for a check that has ended without passing. A check run's
+// state is its conclusion once it completes, and a commit status reports ERROR. None of these will
+// move on its own, so each reads as a failure. gh's own `bucket` field cannot stand in for this
+// list, since it files STARTUP_FAILURE and STALE under pending.
+const FAILED_CHECK_STATES = new Set([
+  'FAILURE',
+  'ERROR',
+  'CANCELLED',
+  'TIMED_OUT',
+  'ACTION_REQUIRED',
+  'STARTUP_FAILURE',
+  'STALE',
+])
+
 export const fetchCiChecks = (
   prNumber: string,
   repo: string,
   execChecks: ChecksExecutor = execGhChecks,
   readRunStatus: RunStatusReader = readGhRunStatus
 ): CiChecksResult => {
-  const result: Record<string, string> = {}
+  const result: Record<string, string> = Object.create(null)
+  const endings: Record<string, string> = Object.create(null)
+  const plainFailures = new Set<string>()
+  const linksByName: Record<string, string[]> = Object.create(null)
   try {
     const output = execChecks(prNumber, repo)
     const checks: CiCheck[] = JSON.parse(output) as CiCheck[]
@@ -504,24 +530,38 @@ export const fetchCiChecks = (
         throw new Error(`fetchCiChecks: a check has no name (${JSON.stringify(check)})`)
       }
 
-      const status = match(String(check.state ?? '').toUpperCase())
-        .with('FAILURE', () => 'failure')
-        .with('SUCCESS', () => 'success')
-        .with('SKIPPED', () => 'skipped')
-        .with('NEUTRAL', () => 'skipped')
-        .otherwise(() => 'pending')
+      const state = String(check.state ?? '').toUpperCase()
+      const status = FAILED_CHECK_STATES.has(state)
+        ? 'failure'
+        : match(state)
+            .with('SUCCESS', () => 'success')
+            .with('SKIPPED', () => 'skipped')
+            .with('NEUTRAL', () => 'skipped')
+            .otherwise(() => 'pending')
 
       // `gh pr checks` does not guarantee a name is unique across workflows, and plain assignment
       // is last-write-wins, so a later success could overwrite an earlier failure under the same
       // name and turn a red run green. Keep the worse status instead.
       const existing = result[check.name]
       result[check.name] = existing === undefined ? status : worseCiStatus(existing, status)
+
+      if (status === 'failure') {
+        recordEnding(check.name, state, endings, plainFailures)
+        linksByName[check.name] = [...(linksByName[check.name] ?? []), check.link ?? '']
+      }
     }
 
     const { stuck, unread } = findStuckChecks(checks, repo, readRunStatus, () =>
       JSON.parse(execChecks(prNumber, repo))
     )
-    return { checks: result, fetchFailed: false, stuckChecks: stuck, unreadRunChecks: unread }
+    return {
+      checks: result,
+      checkEndings: endings,
+      failureLinks: joinLinks(linksByName),
+      fetchFailed: false,
+      stuckChecks: stuck,
+      unreadRunChecks: unread,
+    }
   } catch (error) {
     recordFailure('fetchCiChecks', error)
     // Unlike fetchReviews and fetchUnresolvedThreads, this catch is not routed through
@@ -531,9 +571,41 @@ export const fetchCiChecks = (
     // An unreadable checks fetch and a genuinely empty one are opposite facts, though. The empty
     // case is already fail-closed at `checks.length > 0` in isMergeReady/isCiGreenOnDraft, so this
     // one still has to say it could not read — via ciChecksFetchFailed, not prState.
-    return { checks: {}, fetchFailed: true, stuckChecks: [], unreadRunChecks: [] }
+    return {
+      checks: {},
+      checkEndings: {},
+      failureLinks: {},
+      fetchFailed: true,
+      stuckChecks: [],
+      unreadRunChecks: [],
+    }
   }
 }
+
+// Records how a failing check ended, for CI_FAILURE's detail. A plain FAILURE under a name wins
+// over any other ending under the same name, since one entry really failed. Otherwise the first
+// ending seen is kept.
+const recordEnding = (
+  name: string,
+  state: string,
+  endings: Record<string, string>,
+  plainFailures: Set<string>
+): void => {
+  if (state === 'FAILURE') {
+    plainFailures.add(name)
+    delete endings[name]
+    return
+  }
+
+  if (!plainFailures.has(name) && endings[name] === undefined) {
+    endings[name] = state.toLowerCase().replaceAll('_', '-')
+  }
+}
+
+const joinLinks = (linksByName: Record<string, string[]>): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(linksByName).map(([name, links]) => [name, [...links].sort().join(' ')])
+  )
 
 export interface RunStatus {
   status: string

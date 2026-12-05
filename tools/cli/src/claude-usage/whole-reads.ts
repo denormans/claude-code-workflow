@@ -23,14 +23,23 @@ export type WholeReadReport = {
   rows: WholeReadRow[]
 }
 
+// `inProcessAgentId` names the in-process teammate whose own transcript the event came from. Such
+// a teammate shares its lead's session id, so the session id alone would give its reads the lead's
+// role.
+type EventOrigin = { sessionId: string; subagent: boolean; date: string; inProcessAgentId?: string }
+
 export type WholeReadEvent =
-  | { kind: 'whole-read'; sessionId: string; subagent: boolean; date: string; chars: number }
-  | { kind: 'ranged-read'; sessionId: string; subagent: boolean; date: string; chars: number }
-  | { kind: 'refusal'; sessionId: string; subagent: boolean; date: string; path: string }
+  | (EventOrigin & { kind: 'whole-read'; chars: number })
+  | (EventOrigin & { kind: 'ranged-read'; chars: number })
+  | (EventOrigin & { kind: 'refusal'; path: string })
 
 type ReadCallKind = 'whole-read' | 'ranged-read'
 
-export type WholeReadContext = { subagent: boolean; date: string | undefined }
+export type WholeReadContext = {
+  subagent: boolean
+  date: string | undefined
+  inProcessAgentId?: string
+}
 
 export type WholeReadCollector = {
   add: (record: unknown, context: WholeReadContext) => void
@@ -82,7 +91,14 @@ export const createWholeReadCollector = (): WholeReadCollector => {
       }
 
       seenResults.add(key)
-      const origin = { sessionId, subagent: context.subagent, date: context.date }
+      const origin: EventOrigin = {
+        sessionId,
+        subagent: context.subagent,
+        date: context.date,
+        ...(context.inProcessAgentId === undefined
+          ? {}
+          : { inProcessAgentId: context.inProcessAgentId }),
+      }
       const event = resultEvent(block, readCalls.get(key), origin)
       if (event !== undefined) {
         events.push(event)
@@ -95,7 +111,7 @@ export const createWholeReadCollector = (): WholeReadCollector => {
 
 export const summarizeWholeReads = (
   events: readonly WholeReadEvent[],
-  roleOf: (sessionId: string) => Role,
+  roleOf: (sessionId: string, inProcessAgentId: string | undefined) => Role,
   inWindow: (date: string) => boolean
 ): WholeReadReport => {
   const rows = new Map<WholeReadRole, WholeReadRow>()
@@ -106,7 +122,9 @@ export const summarizeWholeReads = (
       continue
     }
 
-    const role: WholeReadRole = event.subagent ? 'subagent' : roleOf(event.sessionId)
+    const role: WholeReadRole = event.subagent
+      ? 'subagent'
+      : roleOf(event.sessionId, event.inProcessAgentId)
     const row = rows.get(role) ?? emptyRow(role)
     rows.set(role, row)
     if (event.kind === 'whole-read') {
@@ -122,7 +140,8 @@ export const summarizeWholeReads = (
     }
 
     row.refusals += 1
-    const fileKey = `${role}\u0000${event.sessionId}\u0000${event.path}`
+    const producer = `${event.sessionId}\u0000${event.inProcessAgentId ?? ''}`
+    const fileKey = `${role}\u0000${producer}\u0000${event.path}`
     const refusals = (refusalsPerFile.get(fileKey) ?? 0) + 1
     refusalsPerFile.set(fileKey, refusals)
     if (refusals === 2) {
@@ -199,7 +218,7 @@ const textReadKind = (block: Record<string, unknown>): ReadCallKind | undefined 
 const resultEvent = (
   block: Record<string, unknown>,
   callKind: ReadCallKind | undefined,
-  origin: { sessionId: string; subagent: boolean; date: string }
+  origin: EventOrigin
 ): WholeReadEvent | undefined => {
   const text = resultText(block.content)
   if (block.is_error === true) {
@@ -238,5 +257,5 @@ const emptyRow = (role: WholeReadRole): WholeReadRow => ({
 
 const callKey = (sessionId: string, toolUseId: string): string => `${sessionId}\u0000${toolUseId}`
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
+export const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)

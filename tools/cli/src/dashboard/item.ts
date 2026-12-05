@@ -1,10 +1,12 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   boardRootPresence,
   resolveSessionTargetOrRefuse,
   tryResolveRawSessionId,
 } from './session-id.ts'
 import { claimLockWithin, releaseLockAt } from '../pr-monitor/lock.ts'
-import { sessionGlobalScope, storePath } from '../workflow-store/store.ts'
+import { sessionGlobalScope, storePath, storeRoot } from '../workflow-store/store.ts'
 import { runEnter } from './enter.ts'
 import {
   dashboardAvailable,
@@ -30,9 +32,11 @@ import {
   loadState,
   nextDeferredId,
   refuseCorruptState,
-  saveState,
   stateFileIsCorrupt,
   stateFilePath,
+  updateState,
+  updateStateIfLockClaimed,
+  updateStateOrRefuse,
   type DashboardSessionState,
   type DeferredQuestion,
   type ItemReference,
@@ -40,6 +44,9 @@ import {
 } from './state.ts'
 import { getRequestedExitCode, setRequestedExitCode } from '../runtime-exit-code.ts'
 import { splitLines } from '../split-lines.ts'
+
+// The shape of a Claude Code agent id, which `item add --agent` records as an item's owner.
+const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]+$/
 
 // Caps in characters, measured by Unicode code point (`[...str].length`, not `str.length`'s UTF-16
 // code units) so a multi-byte lede or recommendation is not double-counted. Calibrated against the
@@ -181,6 +188,7 @@ export const runItemAdd = (
     whyMine?: WhyMine
     defer?: boolean
     references?: ItemReference[]
+    agent?: string
   } = {}
 ): void => {
   const {
@@ -192,7 +200,23 @@ export const runItemAdd = (
     whyMine,
     defer = false,
     references = [],
+    agent,
   } = opts
+  if (agent !== undefined && !AGENT_ID_PATTERN.test(agent)) {
+    process.stderr.write(
+      `dashboard: --agent must be an agent id made of letters, digits, "_" and "-" — got: ${agent}\n`
+    )
+    setRequestedExitCode(1)
+    return
+  }
+  if (agent !== undefined && defer) {
+    process.stderr.write(
+      'dashboard: --agent cannot be combined with --defer — a queued question is posted later without ' +
+        'an owner. Drop --defer to post it now, or drop --agent\n'
+    )
+    setRequestedExitCode(1)
+    return
+  }
   // Argument validation, not a board operation — checked before the bin is even resolved, so a
   // malformed flag combination is refused the same way whether or not the board is reachable
   // (FLOW-211 review).
@@ -235,12 +259,13 @@ export const runItemAdd = (
       stalls !== undefined ? '--stalls' : null,
       whyMine !== undefined ? '--why-mine' : null,
       defer ? '--defer' : null,
+      agent !== undefined ? '--agent' : null,
     ].filter((flag): flag is string => flag !== null)
     if (notForNotes.length > 0) {
       refuseItem(
         `${notForNotes.join(', ')} only appl${notForNotes.length === 1 ? 'ies' : 'y'} to --type question or approval — this item is --type info.`,
-        'A note asks the user for nothing, so there is no decision, recommendation, wait or ' +
-          'deferral for these flags to declare.',
+        'A note asks the user for nothing, so there is no decision, recommendation, wait, ' +
+          'deferral or answer owner for these flags to declare.',
         `Drop ${notForNotes.join(', ')}, or post this as --type question if it needs an answer`,
         DASHBOARD_PROTOCOL_NOTES_SECTION
       )
@@ -330,17 +355,36 @@ export const runItemAdd = (
   const itemId = usableItemId(out)
   if (itemId) {
     if (type !== 'info') {
-      const state = loadState(sessionId)
-      const openItemIds = state?.openItemIds ?? []
-      if (!openItemIds.includes(itemId)) openItemIds.push(itemId)
-      // Spread the existing state rather than rebuilding it field-by-field — a hand-rolled
-      // constructor silently drops any field it doesn't name, and parentId is exactly such a
-      // field: it is the tree-structure pointer that keys a node to its epic root, so dropping
-      // it here orphans this node from the epic (FLOW-136).
-      saveState(sessionId, {
-        ...(state ?? { registered: true, phase: '', openItemIds: [] }),
-        openItemIds,
+      const recorded = updateState(sessionId, (state) => {
+        // The file may have turned unreadable since the check above, and saving over it would
+        // destroy what it records.
+        if (stateFileIsCorrupt(sessionId)) return null
+        const openItemIds = [...(state?.openItemIds ?? [])]
+        if (!openItemIds.includes(itemId)) openItemIds.push(itemId)
+        // Spread the existing state rather than rebuilding it field-by-field — a hand-rolled
+        // constructor silently drops any field it doesn't name, and parentId is exactly such a
+        // field: it is the tree-structure pointer that keys a node to its epic root, so dropping
+        // it here orphans this node from the epic (FLOW-136).
+        const base = state ?? { registered: true, phase: '', openItemIds: [] }
+        return {
+          ...base,
+          openItemIds,
+          ...(agent !== undefined
+            ? { ownerAgentIds: { ...(base.ownerAgentIds ?? {}), [itemId]: agent } }
+            : {}),
+        }
       })
+      if (recorded === null) {
+        process.stderr.write(
+          `dashboard: ${stateFilePath(sessionId)} ${corruptStateDiagnosis(sessionId)} — itemId ${itemId} ` +
+            `was posted, but it was not recorded in the local open-item ledger` +
+            `${agent !== undefined ? ' with its owner' : ''}, since saving over the file would ` +
+            `destroy what it records.\n` +
+            'Inspect and repair or remove the file by hand, then reconcile the ledger against the ' +
+            'posted item by hand.\n'
+        )
+        setRequestedExitCode(1)
+      }
     }
     const result =
       type === 'info' ? { itemId, note: infoNoteReminder(itemId, sessionId) } : { itemId }
@@ -592,46 +636,63 @@ const queueDeferredQuestion = (
     refuseCorruptState(sessionId, 'queue this deferred question')
     return
   }
-  const state = loadState(sessionId)
-  const queue = deferredQuestionsOf(state)
-  const base = state ?? { registered: true, phase: '', openItemIds: [] }
-  // base.phase travels here from the persisted state file, not from this build's own --phase parser
-  // — an older or different CLI build's runEnter could have written it with a laxer (or no) grammar
-  // check, and it composes unvalidated into composeDeferredEntry's "Deferred at <phase>" blockquote
-  // line the same way --recommend/--stalls do. Re-checked at the point it becomes deferredAtPhase,
-  // not assumed safe because SOME --phase parser validated it at write time.
-  if (/[\r\n]/.test(base.phase) || reproducesDeclarationGrammar(base.phase)) {
-    refuseItem(
-      'this session’s persisted phase can forge or corrupt the "Deferred at <phase>" line this ' +
-        'deferral would compose into.',
-      'deferredAtPhase is read from the state file as written by whatever build last ran `session ' +
-        'enter --phase`, not re-validated by this build’s own --phase parser — a state file written ' +
-        'by an older or different build can carry a phase this deferral would otherwise compose ' +
-        'unvalidated into the flush prompt.',
-      'Re-enter with a --phase value that carries no " · " delimiter, bold-label marker, or line break, then defer again'
-    )
-    return
-  }
-  const { id, counter } = nextDeferredId(state)
-  const entry = deferredEntryFor(parts, id, base.phase, references)
-  // Checked against what the FLUSH will actually compose for this one entry — composeDeferredEntry
-  // adds the "Deferred at <phase>" line beyond what composeSingleQuestion's immediate-post shape
-  // carries. Measured with no --context, since that is checked independently at flush time and is
-  // not knowable here. Without this, one over-long entry could enter the queue and refuse every
-  // later flush, with no way to shorten it short of dropping it.
-  if (!deferredEntryFits(entry)) {
-    return
-  }
-  // Spread the loaded state rather than rebuilding it — a hand-rolled constructor silently drops any
-  // field it does not name, and parentId is exactly such a field (FLOW-136). `deferredIdCounter` is
+  // The id and the phase come from the state read under the lock, so two defers at once get distinct
+  // ids, the counter only rises, and a concurrent re-entry cannot leave the entry with a stale phase.
+  // Spread that state rather than rebuilding it — a hand-rolled constructor silently drops any field
+  // it does not name, and parentId is exactly such a field (FLOW-136). `deferredIdCounter` is
   // written here, not inside `nextDeferredId` — computing an id is a pure read, and a refused entry
-  // (the cap check above) must never advance the counter for an id nobody ever saw.
-  saveState(sessionId, {
-    ...base,
-    deferredQuestions: [...queue, entry],
-    deferredIdCounter: counter,
+  // must never advance the counter for an id nobody ever saw.
+  let queued: DeferredQuestion | undefined
+  let refusedUnreadable: true | undefined
+  updateStateOrRefuse(sessionId, (current) => {
+    // loadState answers null for an unreadable file as for an absent one, and an object for one with
+    // a shape-invalid field it can skip; only an absent file is clean.
+    if (stateFileIsCorrupt(sessionId)) {
+      refusedUnreadable = true
+      return null
+    }
+    const latest = current ?? { registered: true, phase: '', openItemIds: [] }
+    // latest.phase travels here from the persisted state file, not from this build's own --phase
+    // parser — an older or different CLI build's runEnter could have written it with a laxer (or no)
+    // grammar check, and it composes unvalidated into composeDeferredEntry's "Deferred at <phase>"
+    // blockquote line the same way --recommend/--stalls do. Re-checked at the point it becomes
+    // deferredAtPhase, not assumed safe because SOME --phase parser validated it at write time.
+    if (/[\r\n]/.test(latest.phase) || reproducesDeclarationGrammar(latest.phase)) {
+      refuseItem(
+        'this session’s persisted phase can forge or corrupt the "Deferred at <phase>" line this ' +
+          'deferral would compose into.',
+        'deferredAtPhase is read from the state file as written by whatever build last ran `session ' +
+          'enter --phase`, not re-validated by this build’s own --phase parser — a state file written ' +
+          'by an older or different build can carry a phase this deferral would otherwise compose ' +
+          'unvalidated into the flush prompt.',
+        'Re-enter with a --phase value that carries no " · " delimiter, bold-label marker, or line break, then defer again'
+      )
+      return null
+    }
+    const { id, counter } = nextDeferredId(current)
+    const entry = deferredEntryFor(parts, id, latest.phase, references)
+    // Checked against what the FLUSH will actually compose for this one entry — composeDeferredEntry
+    // adds the "Deferred at <phase>" line beyond what composeSingleQuestion's immediate-post shape
+    // carries. Measured with no --context, since that is checked independently at flush time and is
+    // not knowable here. Without this, one over-long entry could enter the queue and refuse every
+    // later flush, with no way to shorten it short of dropping it.
+    if (!deferredEntryFits(entry)) {
+      return null
+    }
+    queued = entry
+    return {
+      ...latest,
+      deferredQuestions: [...deferredQuestionsOf(latest), entry],
+      deferredIdCounter: counter,
+    }
   })
-  process.stdout.write(JSON.stringify({ deferredId: entry.id }) + '\n')
+  if (refusedUnreadable !== undefined) {
+    refuseCorruptState(sessionId, 'queue this deferred question')
+    return
+  }
+  if (queued !== undefined) {
+    process.stdout.write(JSON.stringify({ deferredId: queued.id }) + '\n')
+  }
 }
 
 const deferredEntryFor = (
@@ -986,9 +1047,9 @@ const approvalIsAllowed = (sessionId: string, approvalKind: ApprovalKind | undef
   // A DEFERRED question is an open question the board cannot see: it lives on local state until the
   // flush. §3.1 gates an advancement approval on open questions "deferred or not", so this is checked
   // before the board read. By the time this runs, runItemAdd has already refused every state
-  // `stateFileIsCorrupt` covers — present but unparseable, and present with a shape-invalid
-  // `deferredQuestions` — so the only way loadState returns null here is a state file that has
-  // never been written for this node at all — which correctly admits the approval:
+  // `stateFileIsCorrupt` covers (see its comment for the cases), so the only way loadState returns
+  // null here is a state file that has never been written for this node at all — which correctly
+  // admits the approval:
   // deferredQuestionsOf(null) is [], and a node that has never deferred anything has nothing pending.
   const pending = deferredQuestionsOf(loadState(sessionId))
   if (pending.length > 0) {
@@ -1089,13 +1150,32 @@ export const runItemDropDeferred = (
     refuseCorruptState(sessionId, 'drop this deferred question')
     return
   }
-  const state = loadState(sessionId)
-  const queue = deferredQuestionsOf(state)
-  const target = queue.find((entry) => entry.id === id)
-  if (state === null || target === undefined) {
+  // The entry is looked up in the state read under the lock, so of two drops of one id at once only
+  // the first finds it.
+  let missingQueue: DeferredQuestion[] | undefined
+  let refusedUnreadable: true | undefined
+  const saved = updateStateOrRefuse(sessionId, (current) => {
+    // loadState answers null for an unreadable file as for an absent one, and an object for one with
+    // a shape-invalid field it can skip; only an absent file is clean.
+    if (stateFileIsCorrupt(sessionId)) {
+      refusedUnreadable = true
+      return null
+    }
+    const queue = deferredQuestionsOf(current)
+    if (current === null || !queue.some((entry) => entry.id === id)) {
+      missingQueue = queue
+      return null
+    }
+    return { ...current, deferredQuestions: queue.filter((entry) => entry.id !== id) }
+  })
+  if (refusedUnreadable !== undefined) {
+    refuseCorruptState(sessionId, 'drop this deferred question')
+    return
+  }
+  if (missingQueue !== undefined) {
     process.stderr.write(
       `dashboard: no deferred question with id ${JSON.stringify(id)} on this node — queued ids: ` +
-        `${queue.length === 0 ? '(none)' : queue.map((entry) => entry.id).join(', ')}\n` +
+        `${missingQueue.length === 0 ? '(none)' : missingQueue.map((entry) => entry.id).join(', ')}\n` +
         'Ids are addressable only while the entry is queued, and they are per node.\n' +
         'Run `dashboard item list-deferred` to see this node’s queue, and pass --key if the ' +
         'question was deferred on a different one.\n'
@@ -1103,16 +1183,15 @@ export const runItemDropDeferred = (
     setRequestedExitCode(1)
     return
   }
-  saveState(sessionId, {
-    ...state,
-    deferredQuestions: queue.filter((entry) => entry.id !== id),
-  })
+  if (saved === null) {
+    return
+  }
   process.stdout.write(JSON.stringify({ dropped: id, reason: trimmedReason }) + '\n')
 }
 
 // list-deferred: print this node's queue as JSON. No refusal when the queue is genuinely empty (an
-// empty queue prints `[]`, which is the honest answer) — but a PRESENT, unparseable file must refuse
-// rather than print the identical `[]`: team-cleanup and pr-lifecycle both drain by repeating
+// empty queue prints `[]`, which is the honest answer) — but a PRESENT file `stateFileIsCorrupt`
+// rejects must refuse rather than print the identical `[]`: team-cleanup and pr-lifecycle both drain by repeating
 // list-deferred/flush until list-deferred reports `[]`, so an unreadable file that prints the same
 // thing as a genuinely empty queue makes the flush that would surface the corruption never run.
 // resolveSessionTarget's keyless zero-leaf path falls through to a live board check, so this is not
@@ -1321,28 +1400,29 @@ const recordPostedEntry = (
   entryId: string,
   itemId: string
 ): DashboardSessionState | false => {
-  if (stateFileIsCorrupt(sessionId)) {
-    process.stderr.write(
-      `dashboard: ${stateFilePath(sessionId)} ${corruptStateDiagnosis(sessionId)} — the flush already ` +
-        `posted itemId ${itemId} for ${entryId}, but the local queue was not updated to match, since ` +
-        `treating the file as empty would either overwrite what is actually recorded there or report ` +
-        `a false success as if it holds nothing.\n` +
-        'Inspect and repair or remove the file by hand, then reconcile the queue against the posted ' +
-        'item by hand.\n'
-    )
-    setRequestedExitCode(1)
-    return false
-  }
-  const baseState = loadState(sessionId) ?? snapshot
-  const openItemIds = baseState?.openItemIds ?? []
-  if (!openItemIds.includes(itemId)) openItemIds.push(itemId)
-  const nextState: DashboardSessionState = {
-    ...(baseState ?? { registered: true, phase: '', openItemIds: [] }),
-    openItemIds,
-    deferredQuestions: deferredQuestionsOf(baseState).filter((entry) => entry.id !== entryId),
-  }
-  saveState(sessionId, nextState)
-  return nextState
+  const saved = updateState(sessionId, (current) => {
+    if (stateFileIsCorrupt(sessionId)) return null
+    const baseState = current ?? snapshot
+    const openItemIds = [...(baseState?.openItemIds ?? [])]
+    if (!openItemIds.includes(itemId)) openItemIds.push(itemId)
+    return {
+      ...(baseState ?? { registered: true, phase: '', openItemIds: [] }),
+      openItemIds,
+      deferredQuestions: deferredQuestionsOf(baseState).filter((entry) => entry.id !== entryId),
+    }
+  })
+  if (saved !== null) return saved
+
+  process.stderr.write(
+    `dashboard: ${stateFilePath(sessionId)} ${corruptStateDiagnosis(sessionId)} — the flush already ` +
+      `posted itemId ${itemId} for ${entryId}, but the local queue was not updated to match, since ` +
+      `treating the file as empty would either overwrite what is actually recorded there or report ` +
+      `a false success as if it holds nothing.\n` +
+      'Inspect and repair or remove the file by hand, then reconcile the queue against the posted ' +
+      'item by hand.\n'
+  )
+  setRequestedExitCode(1)
+  return false
 }
 
 // §3.1 read in the other direction: an advancement approval and an open question must not sit on one
@@ -1460,9 +1540,16 @@ export const runItemWithdraw = (
   const sessionId = resolveSessionTargetOrRefuse(session, key)
   if (sessionId === null) return false
   if (all) {
+    const held = heldItemIds(sessionId)
+    if (held.owned.length + held.unconfirmed.length > 0 || held.agentHoldInFlight) {
+      return withdrawUnowned(sessionId, held)
+    }
     if (invokeDashboard(['item', 'withdraw', '--session', sessionId, '--all']) === null)
       return false
-    clearOpenItems(sessionId)
+    if (held.ledger.length === 0) {
+      warnIfLocalLedgerUnreconciled(sessionId)
+    }
+    dropOpenItems(sessionId, held.ledger)
     return true
   }
   if (!item) return false // unreachable: the bare-form check above already handled !all && !item
@@ -1501,6 +1588,12 @@ export const runItemConsume = (
     return
   }
 
+  const held = heldItemIds(sessionId)
+  if (held.owned.length + held.unconfirmed.length > 0 || held.agentHoldInFlight) {
+    consumeUnowned(sessionId, held)
+    return
+  }
+
   const out = invokeDashboard(['consume', '--session', sessionId, '--all'])
   if (out === null) {
     return
@@ -1517,6 +1610,257 @@ export const runItemConsume = (
     return
   }
   dropOpenItems(sessionId, consumed)
+}
+
+interface HeldItems {
+  // Items whose owner's hold is live.
+  owned: string[]
+  // Items whose owner's hold could not be read either way: left alone like owned ones.
+  unconfirmed: string[]
+  // The node's open items as they stood in the same read as `owned` and `unconfirmed`: a per-item
+  // `--all` acts on this list, so an item posted after the read is never one of its candidates.
+  ledger: string[]
+  // Whether any agent's hold file for this session is live or cannot be read, owner recorded or not:
+  // a hold still posting its item has a file before the item has an owner entry.
+  agentHoldInFlight: boolean
+}
+
+// The ids another agent still holds. An `ownerAgentIds` entry counts while its owner's hold is live:
+// hooks/permission-hold.sh writes `pending <target>` to
+// `<store root>/permission/<session id>.<agent id>` before it posts the item, rewrites it as
+// `<item id> <target>` once it has the id, each time by renaming a temp file onto it, and removes it
+// in `finish()` and `withdraw_unposted`. The file stays past the hold's deadline until the clearing
+// hook removes it. Each owner's hold is read as one of three states (`holdStateOf`):
+// - live: the file's first field is the item's id or `pending`; the item is left to its owner.
+// - dead: the file is absent (ENOENT) and the raw session id names it, or its first field is another
+//   item's id; the owner entry is dropped here and `--all` takes the item like any other.
+// - unknown: any other read error, an empty file or one with no first field, or an absent file when
+//   no raw session id was available; the item is left alone and reported as unconfirmed, since
+//   dropping the owner would let `--all` take an item whose owner may still be waiting on it.
+const heldItemIds = (sessionId: string): HeldItems => {
+  const rawSessionId = tryResolveRawSessionId()
+  const state = loadState(sessionId)
+  const owners = state?.ownerAgentIds ?? {}
+  const held: HeldItems = {
+    owned: [],
+    unconfirmed: [],
+    ledger: state?.openItemIds ?? [],
+    agentHoldInFlight: agentHoldFileInFlight(rawSessionId ?? sessionId),
+  }
+  const dead: string[] = []
+
+  for (const [id, agent] of Object.entries(owners)) {
+    const hold = holdStateOf(rawSessionId, sessionId, agent, id)
+    if (hold === 'live') {
+      held.owned.push(id)
+    } else if (hold === 'unknown') {
+      held.unconfirmed.push(id)
+    } else {
+      dead.push(id)
+    }
+  }
+
+  if (dead.length > 0 && state !== null) {
+    updateStateIfLockClaimed(sessionId, (current) =>
+      current === null || stateFileIsCorrupt(sessionId) ? null : withoutOwners(current, dead)
+    )
+  }
+
+  return held
+}
+
+// The hold file is named by the raw Claude session id. With none available the node id names the
+// file instead, which equals the raw id for a plain root: a file read there is as definite as one
+// under the raw id, but an absent one is unknown, since the raw id may differ.
+const holdStateOf = (
+  rawSessionId: string | null,
+  sessionId: string,
+  agent: string,
+  itemId: string
+): 'live' | 'dead' | 'unknown' => {
+  const read = readHoldFile(
+    join(storeRoot(), 'permission', `${rawSessionId ?? sessionId}.${agent}`),
+    itemId
+  )
+  if (read === 'live') {
+    return 'live'
+  }
+  if (read === 'other') {
+    return 'dead'
+  }
+  return read === 'absent' && rawSessionId !== null ? 'dead' : 'unknown'
+}
+
+// True when a hold file named `<session id>.<agent id>` is live or cannot be read, whichever item it
+// names. A directory that cannot be listed counts as in flight unless it does not exist.
+const agentHoldFileInFlight = (sessionPrefix: string): boolean => {
+  const dir = join(storeRoot(), 'permission')
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+
+  return names
+    .filter((name) => name.startsWith(`${sessionPrefix}.`))
+    .some((name) => {
+      const read = readHoldFile(join(dir, name), null)
+      return read === 'live' || read === 'unreadable'
+    })
+}
+
+// One read of a hold file, in four results: 'live' when its first field is `pending` (the item is
+// still being posted) or the item's id (any item's, when `itemId` is null), 'other' when the first
+// field is anything else non-empty, 'absent' when the read fails with ENOENT, and 'unreadable' for
+// any other read error and for an empty file or one with no first field, which says nothing about
+// whose hold it is.
+const readHoldFile = (
+  path: string,
+  itemId: string | null
+): 'live' | 'other' | 'absent' | 'unreadable' => {
+  try {
+    const first = readFileSync(path, 'utf8').split(/\s+/)[0]
+    if (first === undefined || first === '') {
+      return 'unreadable'
+    }
+    return itemId === null || first === itemId || first === 'pending' ? 'live' : 'other'
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unreadable'
+  }
+}
+
+// `--all` for a node holding items another agent posted: the board's own `--all` cannot leave an
+// item out, so this node's other items are acted on one by one and the owned ones are left for their
+// owner. The candidates are this node's ledger (`openItemIds`), never a board listing: `answers` and
+// `comments` stamp every released item read, which would let the unread ones be consumed.
+//
+// Same set as the board's `--all` (ai-workflow-app's `consume` service and its `consumeMissReason`):
+// `--all` takes released items whose answers are marked read and reports released unread ones under
+// `skippedUnread`; a single `--item` refuses an unread item with "has not been marked read" and an
+// item in any other state with "is not released" or "taken back". Those two classes are what `--all`
+// ignores, so they are skipped here too. Released comments are not in the ledger (the user posts
+// them), so they stay released until `dashboard comments` and `consume --item`.
+const consumeUnowned = (sessionId: string, held: HeldItems): void => {
+  const pending = held.ledger
+  const result = actOnEach(
+    pending.filter((id) => !held.owned.includes(id) && !held.unconfirmed.includes(id)),
+    (id) => ['consume', '--session', sessionId, '--item', id],
+    (detail) => {
+      if (/has not been marked read/.test(detail)) {
+        return 'unread'
+      }
+      return /is not released|taken back/.test(detail) ? 'skip' : 'failed'
+    }
+  )
+  dropOpenItems(sessionId, result.done)
+  reportSkippedUnreadCount(result.unread)
+  reportSkippedOwned(
+    'consume',
+    pending.filter((id) => held.owned.includes(id))
+  )
+  reportSkippedUnconfirmed(
+    'consume',
+    pending.filter((id) => held.unconfirmed.includes(id))
+  )
+  reportFailedItems('consume', result.failed)
+  process.stderr.write(
+    'dashboard: consume --all did not consume released comments — read them with `dashboard comments`, ' +
+      'then `dashboard item consume --item "<id>"` for each\n'
+  )
+}
+
+// `item withdraw --all` takes this session's open, draft and ready items and leaves released and
+// consumed ones alone; a single `--item` on those refuses with "only open, draft or ready items can
+// be withdrawn" (ai-workflow-app's `withdrawItem`), so that refusal is skipped here.
+const withdrawUnowned = (sessionId: string, held: HeldItems): boolean => {
+  const pending = held.ledger
+  const result = actOnEach(
+    pending.filter((id) => !held.owned.includes(id) && !held.unconfirmed.includes(id)),
+    (id) => ['item', 'withdraw', '--item', id],
+    (detail) =>
+      /only open, draft or ready items can be withdrawn/.test(detail) ? 'skip' : 'failed'
+  )
+  dropOpenItems(sessionId, result.done)
+  reportSkippedOwned(
+    'withdraw',
+    pending.filter((id) => held.owned.includes(id))
+  )
+  reportSkippedUnconfirmed(
+    'withdraw',
+    pending.filter((id) => held.unconfirmed.includes(id))
+  )
+  reportFailedItems('withdraw', result.failed)
+  return result.failed.length === 0
+}
+
+interface EachResult {
+  done: string[]
+  unread: number
+  failed: string[]
+}
+
+// One backend call per id. A refusal the caller classifies as 'skip' or 'unread' is not a failure;
+// any other failed call is reported on stderr and the loop goes on to the next id. If the backend
+// is gone mid-loop, that id and every one after it are failed, so none is dropped from the ledger.
+const actOnEach = (
+  ids: string[],
+  argsFor: (id: string) => string[],
+  classify: (detail: string) => 'skip' | 'unread' | 'failed'
+): EachResult => {
+  const result: EachResult = { done: [], unread: 0, failed: [] }
+  for (const [index, id] of ids.entries()) {
+    const attempt = invokeDashboardRaw(argsFor(id))
+    if (attempt === null) {
+      process.stderr.write('dashboard: ai-workflow-app is no longer available — stopped early\n')
+      result.failed.push(...ids.slice(index))
+      break
+    }
+    if (attempt.status === 0) {
+      result.done.push(id)
+      continue
+    }
+    const kind = classify(attempt.detail)
+    if (kind === 'unread') {
+      result.unread += 1
+    } else if (kind === 'failed') {
+      process.stderr.write(
+        `dashboard: ai-workflow-app ${argsFor(id).join(' ')} failed: ${attempt.detail}\n`
+      )
+      result.failed.push(id)
+    }
+  }
+  return result
+}
+
+const reportFailedItems = (verb: 'consume' | 'withdraw', failed: string[]): void => {
+  if (failed.length === 0) {
+    return
+  }
+  process.stderr.write(
+    `dashboard: ${verb} --all did not finish: ${String(failed.length)} item(s) failed: ${failed.join(', ')}\n`
+  )
+  setRequestedExitCode(1)
+}
+
+const reportSkippedOwned = (verb: 'consume' | 'withdraw', skipped: string[]): void => {
+  if (skipped.length === 0) {
+    return
+  }
+  process.stderr.write(
+    `dashboard: ${verb} --all skipped ${String(skipped.length)} item(s) posted by another agent: ` +
+      `${skipped.join(', ')} — that agent acts on its own with \`dashboard item ${verb} --item "<id>"\`\n`
+  )
+}
+
+const reportSkippedUnconfirmed = (verb: 'consume' | 'withdraw', skipped: string[]): void => {
+  if (skipped.length === 0) {
+    return
+  }
+  process.stderr.write(
+    `dashboard: ${verb} --all skipped ${String(skipped.length)} item(s) whose owner's hold could not be confirmed: ` +
+      `${skipped.join(', ')} — left alone; run \`dashboard item ${verb} --all\` again once the hold can be read\n`
+  )
 }
 
 // An explicit --session or --key names a node: it is resolved and verified first, its internal id is
@@ -1666,8 +2010,10 @@ const parseConsumedIds = (out: string): string[] | null => {
 // reports nothing, which is indistinguishable from "skipped none": both are silent, and both are
 // correct to be silent, so no warning is emitted for a missing field.
 const reportSkippedUnread = (out: string): void => {
-  const skipped = parseSkippedUnread(out)
-  if (skipped === null || skipped === 0) return
+  reportSkippedUnreadCount(parseSkippedUnread(out) ?? 0)
+}
+const reportSkippedUnreadCount = (skipped: number): void => {
+  if (skipped === 0) return
   process.stderr.write(
     `dashboard: consume --all skipped ${String(skipped)} item(s) whose answers have not been read ` +
       'yet — they are still released; read them with `dashboard answers`, then consume again\n'
@@ -1685,29 +2031,32 @@ const parseSkippedUnread = (out: string): number | null => {
 }
 const dropOpenItems = (sessionId: string, items: string[]): void => {
   if (items.length === 0) return
-  const state = loadState(sessionId)
-  if (!state) {
+  const saved = updateState(sessionId, (state) =>
+    state === null || stateFileIsCorrupt(sessionId)
+      ? null
+      : {
+          ...withoutOwners(state, items),
+          openItemIds: state.openItemIds.filter((id) => !items.includes(id)),
+        }
+  )
+  if (saved === null) {
     warnIfLocalLedgerUnreconciled(sessionId)
-    return
   }
-  saveState(sessionId, {
-    ...state,
-    openItemIds: state.openItemIds.filter((id) => !items.includes(id)),
-  })
 }
-const clearOpenItems = (sessionId: string): void => {
-  const state = loadState(sessionId)
-  if (!state) {
-    warnIfLocalLedgerUnreconciled(sessionId)
-    return
-  }
-  saveState(sessionId, { ...state, openItemIds: [] })
+// The state with the given items' owner entries removed, and the key itself removed once none are left.
+const withoutOwners = (state: DashboardSessionState, items: string[]): DashboardSessionState => {
+  const owners = Object.fromEntries(
+    Object.entries(state.ownerAgentIds ?? {}).filter(([id]) => !items.includes(id))
+  )
+  const next = { ...state }
+  delete next.ownerAgentIds
+  return Object.keys(owners).length > 0 ? { ...next, ownerAgentIds: owners } : next
 }
-// Both callers above run AFTER the board side of the operation already succeeded — only the LOCAL
+// Its callers run AFTER the board side of the operation already succeeded — only the LOCAL
 // open-item ledger update is at stake here. A merely absent state file (no node ever recorded
 // locally) is silently fine, the same "nothing to reconcile" case this file already treats as a
-// no-op elsewhere. A present-but-corrupt one — unparseable, or parsing with a shape-invalid
-// `deferredQuestions` — is the same false-success shape `runItemConsume`'s own `--all` branch
+// no-op elsewhere. A present-but-corrupt one — any file `stateFileIsCorrupt` rejects (see its
+// comment for the cases) — is the same false-success shape `runItemConsume`'s own `--all` branch
 // already warns about for the analogous pre-REV-67 case: the board is now ahead of the local
 // ledger, and nothing here reports that drift on its own. A warning, not a refusal — the failure
 // direction is a stale local id, which the comment on the consumed-ids filter above already argues

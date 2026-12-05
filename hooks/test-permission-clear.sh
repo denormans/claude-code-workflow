@@ -232,6 +232,96 @@ check_contains "12: the item is still withdrawn" "$(calls_log "$ROOT12")" "item 
 check "12: the state file is still removed" "false" \
   "$([[ -f "$HOME12/.claude/workflow-state/permission/session-12" ]] && echo true || echo false)"
 
+# --- Agents sharing the session each have their own hold (FLOW-484) ---------------------------
+# $1 root, $2 HOME, $3 session id, $4 event, $5 agent_id (empty = none)
+run_agent_clear_hook() {
+  local root="$1" home_dir="$2" session_id="$3" event="$4" agent="$5" input
+  input=$(jq -n --arg sid "$session_id" --arg ev "$event" --arg agent "$agent" \
+    '{session_id: $sid, hook_event_name: $ev, cwd: "/tmp/proj"}
+     + (if $agent == "" then {} else {agent_id: $agent} end)')
+  HOOK_EXIT=0
+  printf '%s' "$input" | HOME="$home_dir" bash "$root/hooks/permission-clear.sh" >/dev/null 2>&1 ||
+    HOOK_EXIT=$?
+}
+
+# Writes a main hold and an agent hold for one session.
+make_two_holds() {
+  local home_dir="$1" session_id="$2" agent="$3"
+  mkdir -p "$home_dir/.claude/workflow-state/permission"
+  printf '%s %s\n' "item-main" "target-main" > "$home_dir/.claude/workflow-state/permission/$session_id"
+  printf '%s %s\n' "item-agent" "target-agent" > "$home_dir/.claude/workflow-state/permission/$session_id.$agent"
+}
+
+file_exists() {
+  [[ -f "$1" ]] && echo true || echo false
+}
+
+ROOT13="$TMP_ROOT/c13"
+HOME13="$TMP_ROOT/c13-home"
+make_root "$ROOT13"
+make_two_holds "$HOME13" "session-13" "aimpl-13"
+run_agent_clear_hook "$ROOT13" "$HOME13" "session-13" "PostToolUse" "aimpl-13"
+check "13: an agent's PostToolUse removes that agent's hold" "false" \
+  "$(file_exists "$HOME13/.claude/workflow-state/permission/session-13.aimpl-13")"
+check "13: ...and leaves the main agent's hold" "true" \
+  "$(file_exists "$HOME13/.claude/workflow-state/permission/session-13")"
+check "13: ...and withdraws only the agent's item" "item withdraw --item item-agent --session target-agent" \
+  "$(calls_log "$ROOT13")"
+
+ROOT14="$TMP_ROOT/c14"
+HOME14="$TMP_ROOT/c14-home"
+make_root "$ROOT14"
+make_two_holds "$HOME14" "session-14" "aimpl-14"
+run_agent_clear_hook "$ROOT14" "$HOME14" "session-14" "Stop" ""
+check "14: the main agent's Stop leaves an agent's hold" "true" \
+  "$(file_exists "$HOME14/.claude/workflow-state/permission/session-14.aimpl-14")"
+check "14: ...and removes the main agent's" "false" \
+  "$(file_exists "$HOME14/.claude/workflow-state/permission/session-14")"
+
+for event in SubagentStop TeammateIdle; do
+  ROOT15="$TMP_ROOT/c15-$event"
+  HOME15="$TMP_ROOT/c15-$event-home"
+  make_root "$ROOT15"
+  make_two_holds "$HOME15" "session-15" "aimpl-15"
+  run_agent_clear_hook "$ROOT15" "$HOME15" "session-15" "$event" "aimpl-15"
+  check "15: $event removes that agent's hold" "false" \
+    "$(file_exists "$HOME15/.claude/workflow-state/permission/session-15.aimpl-15")"
+  check "15: $event leaves the main agent's hold" "true" \
+    "$(file_exists "$HOME15/.claude/workflow-state/permission/session-15")"
+  check "15: $event logs unresolved-at-stop" "unresolved-at-stop" "$(log_events "$HOME15")"
+
+  ROOT16="$TMP_ROOT/c16-$event"
+  HOME16="$TMP_ROOT/c16-$event-home"
+  make_root "$ROOT16"
+  make_two_holds "$HOME16" "session-16" "aimpl-16"
+  run_agent_clear_hook "$ROOT16" "$HOME16" "session-16" "$event" ""
+  check "16: $event with no agent_id leaves the main agent's hold" "true" \
+    "$(file_exists "$HOME16/.claude/workflow-state/permission/session-16")"
+  check "16: $event with no agent_id makes no dashboard call" "" "$(calls_log "$ROOT16")"
+done
+
+ROOT17="$TMP_ROOT/c17"
+HOME17="$TMP_ROOT/c17-home"
+make_root "$ROOT17"
+make_two_holds "$HOME17" "session-17" "aimpl-17"
+run_agent_clear_hook "$ROOT17" "$HOME17" "session-17" "PostToolUse" "../session-17"
+check "17: a malformed agent_id exits 0" "0" "$HOOK_EXIT"
+check "17: ...leaves the main agent's hold" "true" \
+  "$(file_exists "$HOME17/.claude/workflow-state/permission/session-17")"
+check "17: ...and makes no dashboard call" "" "$(calls_log "$ROOT17")"
+
+# --- 18: a pending hold (its item is still being posted) is removed without a withdraw --------------
+ROOT18="$TMP_ROOT/c18"
+HOME18="$TMP_ROOT/c18-home"
+make_root "$ROOT18"
+mkdir -p "$HOME18/.claude/workflow-state/permission"
+printf '%s %s\n' "pending" "target-18" > "$HOME18/.claude/workflow-state/permission/session-18"
+run_clear_hook "$ROOT18" "$HOME18" "session-18" "PostToolUse"
+check "18: exit 0" "0" "$HOOK_EXIT"
+check "18: the pending state file is removed" "false" \
+  "$(file_exists "$HOME18/.claude/workflow-state/permission/session-18")"
+check "18: no withdraw is made for an item that does not exist yet" "" "$(calls_log "$ROOT18")"
+
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 if [[ "$FAIL" -gt 0 ]]; then

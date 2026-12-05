@@ -18,6 +18,7 @@ import { loadRegistry, registryFilePath, upsertRegistryNode } from '../dashboard
 import { runWait } from '../dashboard/background-wait.ts'
 import { stderrBeyondNodeWarnings } from '../testing/subprocess-stderr.ts'
 import { escapeRegExp } from '../check-refs/escape-regexp.ts'
+import { readInProcessTeam } from '../dashboard/in-process-team.ts'
 
 // ---------------------------------------------------------------------------
 // No commands/*.ts test convention exists in this codebase (commands/ is thin Stricli glue over
@@ -2640,7 +2641,7 @@ test('CLI FLOW-467: session turn-end and turn-start parse and reach the board on
   )
 })
 
-test('CLI FLOW-467: a teammate’s turn start adds it to its lead’s wait and its turn end removes it, opening no node', () => {
+test('CLI FLOW-467: a teammate’s turn start clears its lead’s wait and its turn end restores it, opening no node', () => {
   upsertRegistryNode(LEAD_SESSION, {
     internalId: 'lead-node-1',
     externalId: `${LEAD_SESSION}_aaaa1111`,
@@ -2671,7 +2672,7 @@ test('CLI FLOW-467: a teammate’s turn start adds it to its lead’s wait and i
   const shell = '{"type":"shell","label":"pnpm test"}'
   assert.deepEqual(readCalls(tmpDir), [
     `session wait --id lead-node-1 --tasks [${shell}]`,
-    `session wait --id lead-node-1 --tasks [${shell},{"type":"teammate","label":"impl"}]`,
+    'session wait --id lead-node-1 --clear',
     `session wait --id lead-node-1 --tasks [${shell}]`,
   ])
 })
@@ -2688,4 +2689,134 @@ test('CLI FLOW-467: session turn-end refuses an --outcome outside finished and f
   assert.equal(status, 252, "exits with Stricli's flag-parse error code")
   assert.equal(stdout, '')
   assert.equal(stderrBeyondNodeWarnings(stderr), 'Expected "bogus" to be one of (finished|failed)')
+})
+
+// `teammates-sync` names the snapshot's owner from the `claude` process above it, found by command
+// line. `exec -a claude` makes the CLI's own process one, with no test seam in the production code.
+const SYNC_PAYLOAD = JSON.stringify({
+  seq: 1,
+  members: [
+    {
+      agentId: 'amate-0123456789abcdef',
+      name: 'mate',
+      role: 'workflow:implementer',
+      status: 'running',
+    },
+  ],
+})
+const SYNC_ARGS = ['--experimental-transform-types', mainTsPath, 'dashboard', 'session']
+
+test('CLI FLOW-483: teammates-sync saves the snapshot owned by the claude process above it', () => {
+  const payloadFile = join(tmpDir, 'sync-payload.json')
+  writeFileSync(payloadFile, SYNC_PAYLOAD)
+
+  const result = spawnSync(
+    'bash',
+    ['-c', 'exec -a claude "$0" "$@" teammates-sync < "$payload"', process.execPath, ...SYNC_ARGS],
+    {
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        payload: payloadFile,
+        NODE_NO_WARNINGS: '1',
+        AI_WORKFLOW_APP_BIN: NONEXISTENT_BIN,
+      },
+    }
+  )
+
+  assert.deepEqual([result.status, result.stdout, result.stderr], [0, '', ''])
+  const team = readInProcessTeam(rawId)
+  assert.equal(team?.owner.pid, result.pid)
+  assert.equal(typeof team?.owner.startedAt, 'number')
+  assert.equal(team?.seq, 1)
+  assert.deepEqual(
+    team?.members.map((m) => [m.name, m.status]),
+    [['mate', 'running']]
+  )
+})
+
+test('CLI FLOW-483: teammates-sync exits 3 naming unchanged when the same seq is sent again', () => {
+  const payloadFile = join(tmpDir, 'sync-payload.json')
+  writeFileSync(payloadFile, SYNC_PAYLOAD)
+  const firstRc = join(tmpDir, 'first-rc')
+  const secondOut = join(tmpDir, 'second-out')
+  const secondErr = join(tmpDir, 'second-err')
+  // One renamed parent runs the CLI twice, so both runs share a `claude` ancestor and so an owner.
+  const inner =
+    '"$0" "$@" teammates-sync < "$payload" > /dev/null 2>&1; echo $? > "$first_rc"; ' +
+    '"$0" "$@" teammates-sync < "$payload" > "$second_out" 2> "$second_err"'
+
+  const result = spawnSync(
+    'bash',
+    ['-c', 'exec -a claude bash -c "$inner" "$0" "$@"', process.execPath, ...SYNC_ARGS],
+    {
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        inner,
+        payload: payloadFile,
+        first_rc: firstRc,
+        second_out: secondOut,
+        second_err: secondErr,
+        NODE_NO_WARNINGS: '1',
+        AI_WORKFLOW_APP_BIN: NONEXISTENT_BIN,
+      },
+    }
+  )
+
+  assert.equal(readFileSync(firstRc, 'utf8'), '0\n')
+  assert.equal(result.status, 3)
+  assert.equal(readFileSync(secondOut, 'utf8'), '')
+  assert.equal(
+    readFileSync(secondErr, 'utf8'),
+    'dashboard session teammates-sync: nothing saved (unchanged)\n'
+  )
+  assert.equal(readInProcessTeam(rawId)?.seq, 1)
+})
+
+test('CLI FLOW-483: teammates-sync with no claude process above it exits 1 and saves nothing', async () => {
+  const payloadFile = join(tmpDir, 'sync-payload.json')
+  writeFileSync(payloadFile, SYNC_PAYLOAD)
+  const outFile = join(tmpDir, 'sync-out')
+  const errFile = join(tmpDir, 'sync-err')
+  const rcFile = join(tmpDir, 'sync-rc')
+
+  // Orphaned into a background subshell, so no `claude` the test itself runs under (a session of
+  // Claude Code, say) is among its ancestors.
+  const launcher = spawnSync(
+    'bash',
+    [
+      '-c',
+      '( "$0" "$@" teammates-sync < "$payload" > "$out" 2> "$err"; echo $? > "$rc.tmp"; mv "$rc.tmp" "$rc" ) > /dev/null 2>&1 &',
+      process.execPath,
+      ...SYNC_ARGS,
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        payload: payloadFile,
+        out: outFile,
+        err: errFile,
+        rc: rcFile,
+        AI_WORKFLOW_APP_BIN: NONEXISTENT_BIN,
+      },
+    }
+  )
+  assert.equal(launcher.status, 0)
+  const deadline = Date.now() + 30_000
+  while (!existsSync(rcFile) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+
+  assert.equal(readFileSync(rcFile, 'utf8'), '1\n')
+  assert.equal(readFileSync(outFile, 'utf8'), '')
+  assert.equal(
+    stderrBeyondNodeWarnings(readFileSync(errFile, 'utf8')),
+    'dashboard session teammates-sync: could not identify the Claude process above this command; nothing saved'
+  )
+  assert.equal(readInProcessTeam(rawId), undefined)
 })

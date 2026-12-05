@@ -8,7 +8,7 @@ import {
 } from '../dashboard/state.ts'
 import { atomicWrite, clearStore, load, sessionScope, storePath } from '../workflow-store/store.ts'
 import { pollTargets } from './check.ts'
-import { loadWatchedFor } from '../pr-monitor/state.ts'
+import { loadWatchedFor, type OwedUserItem, type SessionWatchedPr } from '../pr-monitor/state.ts'
 import { busyTeammateLabels } from '../dashboard/teammate-turns.ts'
 import {
   backgroundTasksFromStopPayload,
@@ -124,6 +124,13 @@ export const runStopGate = (session?: string, payload?: string): void => {
   const isNothingOwed =
     registryUnreadable === undefined && unreadableTargets.length === 0 && released.length === 0
 
+  // A watched PR that owes the user an item is not a wait: it does not move without the user
+  // (FLOW-478). Until that item is open, no wait below may release the stop, whichever wake it
+  // names.
+  const watchedPrs = isNothingOwed && rawId !== undefined ? loadWatchedFor(rawId) : []
+  const owedPrs = owedPrItems(watchedPrs)
+  const isWaitAllowed = isNothingOwed && owedPrs.length === 0
+
   // An open item with nothing released is a wait the wake mod (hooks/wake.ts) answers: it checks the
   // board while the session is idle and starts a turn when the answer is released. Nothing is left
   // for this gate to ask for, so it allows — and re-arms, so a later zero-item stop starts a fresh
@@ -134,10 +141,10 @@ export const runStopGate = (session?: string, payload?: string): void => {
     return
   }
 
-  // A PR this session watches is a wait the wake mod (hooks/wake.ts) answers: while the session is
-  // idle it polls the PR through `mailbox check` and starts a turn on what the monitor reports. A
-  // reason that says nothing can wake the session would be false.
-  if (isNothingOwed && rawId !== undefined && loadWatchedFor(rawId).length > 0) {
+  // A PR this session watches that owes the user no item is a wait the wake mod (hooks/wake.ts)
+  // answers: while the session is idle it polls the PR through `mailbox check` and starts a turn on
+  // what the monitor reports. A reason that says nothing can wake the session would be false.
+  if (isWaitAllowed && watchedPrs.length > 0) {
     clearGateState(gateKey)
     console.log('allow')
     return
@@ -147,7 +154,7 @@ export const runStopGate = (session?: string, payload?: string): void => {
   // reply, or its idle notice when the turn ends, starts the lead's next turn. Its own turn start
   // and end record it (dashboard/teammate-turns.ts), so the session has a wake, and a reason saying
   // nothing can wake it would be false.
-  if (isNothingOwed && rawId !== undefined && busyTeammateLabels(rawId).length > 0) {
+  if (isWaitAllowed && rawId !== undefined && busyTeammateLabels(rawId).length > 0) {
     clearGateState(gateKey)
     console.log('allow')
     return
@@ -156,22 +163,28 @@ export const runStopGate = (session?: string, payload?: string): void => {
   // A background task the turn ended on counts as a wait. The Stop payload lists it, and
   // hooks/mailbox-watch.sh passes the payload in. backgroundTasksFromStopPayload drops teammates,
   // because the engine reports an idle teammate as running.
-  if (isNothingOwed && stopPayloadTasks(payload).length > 0) {
+  if (isWaitAllowed && stopPayloadTasks(payload).length > 0) {
     clearGateState(gateKey)
     console.log('allow')
     return
   }
 
   // A conversation node is one `item add` opened for a session no workflow entered (FLOW-439).
-  // With nothing open or released there is no work to send the agent back to, so the zero-item
-  // block below does not apply.
-  if (isNothingOwed && activePhase === CONVERSATION_PHASE) {
+  // With nothing open, released or owed there is no work to send the agent back to, so the
+  // zero-item block below does not apply.
+  if (isWaitAllowed && activePhase === CONVERSATION_PHASE) {
     clearGateState(gateKey)
     console.log('allow')
     return
   }
 
-  const signature = computeSignature(openItemIds, unreadableTargets, registryUnreadable, released)
+  const signature = computeSignature(
+    openItemIds,
+    unreadableTargets,
+    registryUnreadable,
+    released,
+    owedPrs
+  )
   const stored = loadGateState(gateKey)
   // A signature change means the pending situation changed while the gate was blocking — re-arm
   // rather than stay exhausted from the prior attempts.
@@ -185,7 +198,7 @@ export const runStopGate = (session?: string, payload?: string): void => {
   }
 
   console.log(
-    `block\n${buildReason(openItemIds, unreadableTargets, activePhase, registryUnreadable, released)}`
+    `block\n${buildReason(openItemIds, unreadableTargets, activePhase, registryUnreadable, released, owedPrs)}`
   )
 }
 
@@ -258,6 +271,19 @@ const stopPayloadTasks = (payload: string | undefined): BackgroundTask[] => {
   }
 }
 
+interface OwedPr {
+  pr: string
+  item: OwedUserItem
+}
+
+// Every PR this session watches that owes the user an item. A PR with no saved state yet owes
+// nothing here: the monitor writes it only after a poll whose reads succeed and whose re-check, if
+// any, agrees.
+const owedPrItems = (watched: SessionWatchedPr[]): OwedPr[] =>
+  watched.flatMap(({ prNumber, repo, owedItem }) =>
+    owedItem ? [{ pr: `${repo}#${prNumber}`, item: owedItem }] : []
+  )
+
 interface ReleasedOnNode {
   item: ReleasedItem
   nodeId: string
@@ -305,7 +331,8 @@ const computeSignature = (
   openItemIds: string[],
   unreadableTargets: string[],
   registryUnreadable?: RegistryUnreadableError,
-  released: ReleasedOnNode[] = []
+  released: ReleasedOnNode[] = [],
+  owedPrs: OwedPr[] = []
 ): string => {
   const releasedIds = released.map(({ item }) => item.id).sort()
 
@@ -314,18 +341,21 @@ const computeSignature = (
     ...(unreadableTargets.length > 0 ? { unreadable: unreadableTargets } : {}),
     ...(registryUnreadable !== undefined ? { registryUnreadable: registryUnreadable.message } : {}),
     ...(releasedIds.length > 0 ? { released: releasedIds } : {}),
+    ...(owedPrs.length > 0 ? { owed: owedPrs.map(({ pr, item }) => `${pr}:${item}`).sort() } : {}),
   })
 }
 
-// Each reason names only what is true of its own case. With zero open items and none of the waits
-// runStopGate allows for, this gate knows of no wake for the session (FLOW-223). With unreadable
-// state, nothing here can say what is pending, so the reason says what to repair.
+// Each reason names only what is true of its own case. A watched PR that owes the user an item is
+// no wait. With zero open items and none of the waits runStopGate allows for, this gate knows of no
+// wake for the session (FLOW-223). With unreadable state, nothing here can say what is pending, so
+// the reason says what to repair.
 const buildReason = (
   openItemIds: string[],
   unreadableTargets: string[],
   activePhase?: string,
   registryUnreadable?: RegistryUnreadableError,
-  released: ReleasedOnNode[] = []
+  released: ReleasedOnNode[] = [],
+  owedPrs: OwedPr[] = []
 ): string => {
   if (registryUnreadable !== undefined) {
     return buildRegistryUnreadableReason(registryUnreadable, openItemIds)
@@ -335,6 +365,9 @@ const buildReason = (
   }
   if (released.length > 0) {
     return buildConsumeReason(released)
+  }
+  if (owedPrs.length > 0) {
+    return buildOwedItemReason(owedPrs)
   }
   return buildKeepWorkingReason(activePhase)
 }
@@ -386,6 +419,25 @@ const buildConsumeReason = (released: ReleasedOnNode[]): string => {
     'unconsumed item stays released on the board, reading as unanswered. ' +
     `Act on each one, then consume it:\n${entries}\n` +
     `This gate releases after ${MAX_BLOCKS} attempts either way.`
+  )
+}
+
+const owedItemText: Record<OwedUserItem, string> = {
+  'flip-to-ready-approval': 'the flip-to-ready approval (PR Lifecycle CI_GREEN_ON_DRAFT handler)',
+  'merge-item': 'the merge item (PR Lifecycle MERGE_READY handler)',
+}
+
+// A watched PR that is waiting on the user is no wait: it does not move without the user.
+const buildOwedItemReason = (owedPrs: OwedPr[]): string => {
+  const owed = owedPrs.map(({ pr, item }) => `${pr} needs ${owedItemText[item]}`).join('; ')
+
+  return (
+    `A PR you watch is waiting on the user, so watching it is no wait: ${owed}. ` +
+    `Post it with \`dashboard item add --type approval\` as that handler says, then end the ` +
+    `turn; never ask for it only in the terminal. If that handler holds the item back, for ` +
+    `example while rework after a rejected flip is in flight, keep working instead of ` +
+    `stopping. This reads the monitor's last poll, so if the PR has already moved on, re-read ` +
+    `it. This gate releases after ${MAX_BLOCKS} attempts either way.`
   )
 }
 

@@ -99,6 +99,12 @@ export type CoderabbitStatus = 'none' | 'rate-limited' | 'paused'
 
 export interface PrState {
   ciChecks: Record<string, string>
+  // How each failing check ended when that was not a plain FAILURE, as read this poll (see
+  // fetchCiChecks). Only the current poll's is read, so it is never normalized from saved state.
+  ciCheckEndings?: Record<string, string>
+  // Each failing check's job links, as fetchCiChecks joins them. Unlike ciCheckEndings this is
+  // saved and read back, since CI_FAILURE compares it against the previous poll's.
+  ciFailureLinks?: Record<string, string>
   // isMergeReady runs on `previous` too, so a truncated check set persisted as green would
   // suppress the merge-ready edge from the store side.
   ciChecksFetchFailed: boolean
@@ -282,6 +288,7 @@ const normalizeState = (raw: Partial<PrState>): PrState => {
     // Defaults to FAILED for a legacy entry written before the field existed, and for a
     // wrong-shaped ciChecks: in both cases the check set on hand is not one we can call complete.
     ciChecksFetchFailed: booleanOr(raw.ciChecksFetchFailed, true) || !isRecord(raw.ciChecks),
+    ciFailureLinks: isRecord(raw.ciFailureLinks) ? raw.ciFailureLinks : undefined,
     unresolvedThreads: threads ?? [],
     // Defaults to FAILED for a legacy entry written before the field existed: that entry's empty
     // thread list may be an unreadable fetch, and there is no way to tell now. Defaulting to
@@ -583,8 +590,9 @@ const loadStore = (): Store => {
     const now = Date.now()
     const prs: Record<string, StoreEntry> = {}
     for (const [key, entry] of Object.entries(entries)) {
-      if (!entry || typeof entry.updatedAt !== 'string') continue
-      if (now - new Date(entry.updatedAt).getTime() > STALE_ENTRY_MS) continue // prune stale
+      if (!isCurrentEntry(entry, now)) {
+        continue
+      }
       prs[key] = {
         state: normalizeState(entry.state ?? {}),
         updatedAt: entry.updatedAt,
@@ -601,7 +609,7 @@ const loadStore = (): Store => {
     const rawSelfReady = raw.selfReady ?? {}
     const selfReady: Record<string, string> = {}
     for (const [key, recordedAt] of Object.entries(rawSelfReady)) {
-      if (typeof recordedAt !== 'string' || !Number.isFinite(Date.parse(recordedAt))) {
+      if (!isAckTime(recordedAt)) {
         continue
       }
       selfReady[key] = recordedAt
@@ -618,6 +626,16 @@ const loadStore = (): Store => {
     return { prs: {} }
   }
 }
+
+const isCurrentEntry = (entry: StoreEntry | undefined, now: number): entry is StoreEntry =>
+  !!entry &&
+  typeof entry.updatedAt === 'string' &&
+  Number.isFinite(Date.parse(entry.updatedAt)) &&
+  !(now - new Date(entry.updatedAt).getTime() > STALE_ENTRY_MS)
+
+// Whether a stored `selfReady` value counts as an unspent `--ack-ready` ack.
+const isAckTime = (recordedAt: unknown): recordedAt is string =>
+  typeof recordedAt === 'string' && Number.isFinite(Date.parse(recordedAt))
 
 const writeStore = (store: Store): void => {
   atomicWrite(statePath(), JSON.stringify(store, null, 2))
@@ -739,11 +757,19 @@ export const loadWatched = (): WatchedPr[] =>
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, pr]) => pr)
 
-// The PRs a given session watches, for a reader running outside that session's own process (the
-// Stop hook), which names the session by its raw id as monitor-deaths does. Read-only and lock-free.
-// A store that is absent, unreadable or unparseable reads as watching nothing: the Stop gate treats
-// a watched PR as a reason to stop quietly, so an unknown list must not grant one.
-export const loadWatchedFor = (rawSessionId: string): WatchedPr[] => {
+// What a watched PR owes the user before its session may go quiet on it (FLOW-478). A draft with
+// every check green waits on the flip-to-ready approval, unless an `--ack-ready` ack is unspent,
+// and a merge-ready PR waits on the merge item: neither moves without the user.
+export type OwedUserItem = 'flip-to-ready-approval' | 'merge-item'
+
+export type SessionWatchedPr = WatchedPr & { owedItem: OwedUserItem | null }
+
+// The PRs a given session watches, each with what it owes the user, for a reader running outside
+// that session's own process (the Stop hook), which names the session by its raw id as
+// monitor-deaths does. Read-only and lock-free, and every PR is judged from one read of the store.
+// A store that is absent, unreadable or unparseable reads as watching nothing, so it grants the
+// Stop gate no wait.
+export const loadWatchedFor = (rawSessionId: string): SessionWatchedPr[] => {
   let raw: string
   try {
     raw = readFileSync(join(storeDir(rawSessionId), 'state.json'), 'utf-8')
@@ -755,10 +781,37 @@ export const loadWatchedFor = (rawSessionId: string): WatchedPr[] => {
     const parsed = JSON.parse(raw) as Partial<Store>
     return Object.entries(parsed.watched ?? {})
       .sort(([a], [b]) => a.localeCompare(b))
-      .flatMap(([, entry]) => normalizeWatched(entry) ?? [])
+      .flatMap(([, entry]) => {
+        const pr = normalizeWatched(entry)
+        return pr ? [{ ...pr, owedItem: owedItemIn(parsed, prKey(pr.prNumber, pr.repo)) }] : []
+      })
   } catch {
     return []
   }
+}
+
+// A PR with no saved state, only a stale one or one that cannot be read owes nothing.
+const owedItemIn = (store: Partial<Store>, key: string): OwedUserItem | null => {
+  try {
+    const entry = store.prs?.[key]
+    if (!isCurrentEntry(entry, Date.now()) || !entry.state) {
+      return null
+    }
+
+    const item = owedUserItem(normalizeState(entry.state))
+    const isFlipAcked = isAckTime(store.selfReady?.[key])
+    return item === 'flip-to-ready-approval' && isFlipAcked ? null : item
+  } catch {
+    return null
+  }
+}
+
+const owedUserItem = (state: PrState): OwedUserItem | null => {
+  if (isCiGreenOnDraft(state)) {
+    return 'flip-to-ready-approval'
+  }
+
+  return isMergeReady(state) ? 'merge-item' : null
 }
 
 // The wedge counter. Both only touch an entry that still exists: a check whose snapshot predates a
@@ -1454,11 +1507,28 @@ export const compareStates = (
 
   // CI failures
   for (const [name, currentStatus] of Object.entries(current.ciChecks)) {
-    const previousStatus = previous.ciChecks[name] ?? 'pending'
-    if (currentStatus === 'failure' && (previousStatus !== 'failure' || headChanged)) {
+    if (currentStatus !== 'failure') {
+      continue
+    }
+
+    const previousStatus = ownEntry(previous.ciChecks, name) ?? 'pending'
+    const previousLinks = ownEntry(previous.ciFailureLinks, name)
+    const currentLinks = ownEntry(current.ciFailureLinks, name)
+    // A rerun starts new jobs, so a check still failing under a link the previous poll did not
+    // have failed again on a new run, even when no poll saw that run in progress. A link only
+    // leaving the set is not one: a rerun of one of several entries under the name drops its old
+    // link while the name still reads failure from the others.
+    const failedAgain =
+      previousStatus === 'failure' &&
+      previousLinks !== undefined &&
+      currentLinks !== undefined &&
+      hasNewLink(previousLinks, currentLinks)
+    if (previousStatus !== 'failure' || headChanged || failedAgain) {
+      const ending = ownEntry(current.ciCheckEndings, name)
+      const onNewRun = failedAgain && !headChanged ? ' on a new run' : ''
       changes.push({
         type: 'CI_FAILURE',
-        detail: `Check "${name}" failed (was: ${previousStatus})`,
+        detail: `Check "${name}" failed${ending === undefined ? '' : ` (${ending})`}${onNewRun} (was: ${previousStatus})`,
       })
     }
   }
@@ -1566,3 +1636,22 @@ export const compareStates = (
 
   return changes
 }
+
+// The links are the space-joined set fetchCiChecks records (URLs hold no spaces). An empty token is
+// a failing entry with no link, which names no run.
+//
+// Accepted: a non-empty link absent from the previous poll's set. Ignoring empty tokens rejects one
+// case that would otherwise be accepted: a still-failing name whose only tokens absent from that
+// set are empty, meaning a failing entry that lost its link, or a linkless entry (such as a commit
+// status with no target URL) joining the name. The failure direction is a silent absence: no second
+// CI_FAILURE fires for such a name. The name already raised CI_FAILURE when it first read failure
+// on this head.
+const hasNewLink = (previousLinks: string, currentLinks: string): boolean => {
+  const previous = new Set(previousLinks.split(' '))
+  return currentLinks.split(' ').some((link) => link !== '' && !previous.has(link))
+}
+
+// Saved state is parsed JSON, so a check named after an Object.prototype key would otherwise read
+// the inherited value.
+const ownEntry = (record: Record<string, string> | undefined, name: string): string | undefined =>
+  record !== undefined && Object.hasOwn(record, name) ? record[name] : undefined

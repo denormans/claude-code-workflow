@@ -2,10 +2,16 @@ import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import { runRecordEntry, runCheck, runBypass, runBanner } from './run.ts'
-import { markWorkflowEntered, loadWorkflowState, workflowStateFilePath } from './state.ts'
+import {
+  agentMarkerFilePath,
+  loadAgentMarker,
+  markWorkflowEntered,
+  loadWorkflowState,
+  workflowStateFilePath,
+} from './state.ts'
 import { registryFilePath } from '../dashboard/registry.ts'
 import { stateFilePath } from '../dashboard/state.ts'
 import { setRequestedExitCode, getRequestedExitCode } from '../runtime-exit-code.ts'
@@ -37,10 +43,16 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  if (origSessionId === undefined) delete process.env.CLAUDE_CODE_SESSION_ID
-  else process.env.CLAUDE_CODE_SESSION_ID = origSessionId
-  if (origHome === undefined) delete process.env.HOME
-  else process.env.HOME = origHome
+  if (origSessionId === undefined) {
+    delete process.env.CLAUDE_CODE_SESSION_ID
+  } else {
+    process.env.CLAUDE_CODE_SESSION_ID = origSessionId
+  }
+  if (origHome === undefined) {
+    delete process.env.HOME
+  } else {
+    process.env.HOME = origHome
+  }
   try {
     rmSync(tmpDir, { recursive: true, force: true })
   } catch {
@@ -189,6 +201,76 @@ test('runCheck: a blank-phase marker on disk is treated as absent — requested 
   captureStdout(() => runCheck())
 
   assert.equal(getRequestedExitCode(), 3, 'a blank-phase marker does not satisfy the check')
+})
+
+test("runRecordEntry --agent: writes the agent's marker and leaves the session's as it was (FLOW-484)", () => {
+  captureStdout(() => runRecordEntry('prd', 'LEAD-1'))
+  const before = readFileSync(workflowStateFilePath(id), 'utf-8')
+
+  const output = captureStdout(() =>
+    runRecordEntry('  implementation  ', 'TEAM-1', undefined, 'aimpl-1')
+  )
+
+  assert.equal(
+    readFileSync(workflowStateFilePath(id), 'utf-8'),
+    before,
+    "the session's file is unchanged"
+  )
+  const marker = loadAgentMarker(id, 'aimpl-1')
+  assert.equal(marker?.phase, 'implementation', 'the agent marker has the trimmed phase')
+  assert.equal(marker?.key, 'TEAM-1', 'the agent marker has its own key')
+  assert.equal(
+    output,
+    'workflow-state: entry recorded for agent aimpl-1 (phase=implementation, key=TEAM-1)\n'
+  )
+})
+
+test("runRecordEntry --agent: the marker's file name does not start with workflow- (FLOW-484)", () => {
+  captureStdout(() => runRecordEntry('implementation', 'TEAM-1', undefined, 'aimpl-1'))
+
+  const path = agentMarkerFilePath(id, 'aimpl-1')
+  assert.equal(existsSync(path), true, 'the marker is at agentMarkerFilePath')
+  assert.equal(
+    dirname(path),
+    dirname(workflowStateFilePath(id)),
+    "it is in the same directory as the session's marker"
+  )
+  assert.match(basename(path), /^agent-workflow-[0-9a-f]{64}\.json$/)
+})
+
+test("runCheck --agent: only that agent's own marker passes (FLOW-484)", () => {
+  captureStdout(() => runRecordEntry('prd', 'LEAD-1'))
+  captureStdout(() => runBypass('session bypass'))
+  captureStdout(() => runRecordEntry('implementation', 'TEAM-1', undefined, 'aimpl-1'))
+
+  runCheck(undefined, 'aimpl-2')
+  assert.equal(
+    getRequestedExitCode(),
+    3,
+    "another agent's marker, the session's marker and its bypass do not count"
+  )
+
+  resetExitCode()
+  runCheck(undefined, 'aimpl-1')
+  assert.equal(exitCodeIsError(), false, "the agent's own marker passes")
+})
+
+test("runCheck: an agent's marker does not count for the session (FLOW-484)", () => {
+  captureStdout(() => runRecordEntry('implementation', 'TEAM-1', undefined, 'aimpl-1'))
+
+  runCheck()
+
+  assert.equal(getRequestedExitCode(), 3, 'the session still has no workflow entry')
+})
+
+test('runCheck --agent: a corrupt marker file counts as no marker (FLOW-484)', () => {
+  const path = agentMarkerFilePath(id, 'aimpl-1')
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, '{broken')
+
+  runCheck(undefined, 'aimpl-1')
+
+  assert.equal(getRequestedExitCode(), 3, 'a file that cannot be parsed does not pass')
 })
 
 test('runBanner: no state — prints NO WORKFLOW ACTIVE naming all three entry skills', () => {

@@ -16,10 +16,25 @@ import { upsertRegistryNode } from './registry.ts'
 // Helpers (mirrors status.test.ts) — stub the ai-workflow-app binary for the board-resolve path.
 // ---------------------------------------------------------------------------
 
+// Refuses a `--lifecycle` outside active|ended|closed with exit 2 and no stdout, as the real CLI's
+// `session list` does (ai-review-tool `sessionListCommand`); otherwise echoes `stdout` and exits
+// `exitCode`.
 const writeStub = (dir: string, exitCode: number, stdout = ''): string => {
   const path = join(dir, 'ai-workflow-app')
   const stdoutLine = stdout ? `echo ${JSON.stringify(stdout)}` : ''
-  writeFileSync(path, `#!/usr/bin/env bash\n${stdoutLine}\nexit ${exitCode}\n`)
+  const rejectUnknownLifecycle = [
+    'prev=""',
+    'for arg in "$@"; do',
+    '  if [ "$prev" = "--lifecycle" ] && [ "$arg" != active ] && [ "$arg" != ended ] && [ "$arg" != closed ]; then',
+    '    echo "Expected \\"$arg\\" to be one of (active|ended|closed)" >&2; exit 2',
+    '  fi',
+    '  prev="$arg"',
+    'done',
+  ].join('\n')
+  writeFileSync(
+    path,
+    `#!/usr/bin/env bash\n${rejectUnknownLifecycle}\n${stdoutLine}\nexit ${exitCode}\n`
+  )
   chmodSync(path, 0o755)
   return path
 }
@@ -498,9 +513,19 @@ test('resolveSessionTarget: bin present at board-check time but gone by the time
 })
 
 // ---------------------------------------------------------------------------
-// resolveViaBoard's root match must be genuinely active — an ended/closed root must not be
+// resolveViaBoard's root match must be open (active or paused) — an ended/closed root must not be
 // silently resolved as if it were still live.
 // ---------------------------------------------------------------------------
+
+test('resolveSessionTarget: empty registry + board has our root PAUSED → resolves it', () => {
+  writeStub(
+    tmpDir,
+    0,
+    JSON.stringify([boardRow({ id: 'board-root-id', externalId: rawId, lifecycle: 'paused' })])
+  )
+  process.env.AI_WORKFLOW_APP_BIN = join(tmpDir, 'ai-workflow-app')
+  assert.equal(resolveSessionTarget(), 'board-root-id')
+})
 
 test('resolveSessionTarget: empty registry + board has our root but it is ENDED → not resolved, throws', () => {
   writeStub(

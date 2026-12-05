@@ -35,6 +35,15 @@ main() {
   fi
 
   agent_type=$(jq -r '.agent_type // empty' <<<"$input")
+  # An in-process teammate's agent_type is its name; its role is in its metadata (FLOW-484).
+  local actor_lib
+  actor_lib="$(dirname "${BASH_SOURCE[0]:-$0}")/lib/actor.sh"
+  if [[ -n "$(jq -r '.agent_id // empty' <<<"$input")" && -r "$actor_lib" ]] && source "$actor_lib"; then
+    identify_actor "$input"
+    if [[ "$ACTOR_KIND" == "in-process-teammate" ]]; then
+      agent_type="$ACTOR_ROLE"
+    fi
+  fi
   if ! is_guarded_type "$agent_type"; then
     exit 0
   fi

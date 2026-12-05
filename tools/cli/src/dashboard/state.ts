@@ -9,6 +9,7 @@ import {
   storePath,
   unreadableErrnoPhrase,
 } from '../workflow-store/store.ts'
+import { claimLockWithin, releaseLockAt } from '../pr-monitor/lock.ts'
 import { setRequestedExitCode } from '../runtime-exit-code.ts'
 
 // Why a question is the user's to answer. Five values, seven routes — the mapping is fixed and lives
@@ -85,6 +86,11 @@ export interface DashboardSessionState {
   // `deferredQuestions` above — a state file written before this field existed has issued nothing
   // under it, so 0 is correct, not a guess.
   deferredIdCounter?: number
+  // Items posted by an agent other than the lead (`item add --agent`), keyed by item id, with the
+  // posting agent's id. `consume --all` and `withdraw --all` leave these to their owner while its
+  // hold file protects them (`heldItemIds` in item.ts), and the owner acts on one with `--item`.
+  // Absent === none, and an id leaves this map when it leaves `openItemIds`.
+  ownerAgentIds?: Record<string, string>
 }
 
 // The phase of a root node that `item add` opened for a session no workflow entered (FLOW-439).
@@ -131,6 +137,7 @@ export const loadState = (sessionId: string): DashboardSessionState | null => {
       ...(typeof raw.deferredIdCounter === 'number'
         ? { deferredIdCounter: raw.deferredIdCounter }
         : {}),
+      ...(isStringRecord(raw.ownerAgentIds) ? { ownerAgentIds: raw.ownerAgentIds } : {}),
     }
   } catch {
     return null
@@ -217,13 +224,109 @@ const loadBearingFieldIsCorrupt = (raw: Partial<DashboardSessionState>): boolean
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((entry) => typeof entry === 'string')
 
+// Not load-bearing the way `openItemIds` is: a malformed map is read as no owners rather than as a
+// corrupt file, so a bad value here can never stop the session from going quiet.
+const isStringRecord = (value: unknown): value is Record<string, string> =>
+  typeof value === 'object' &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.values(value).every((entry) => typeof entry === 'string')
+
 export const saveState = (sessionId: string, state: DashboardSessionState): void => {
   atomicWrite(stateFilePath(sessionId), JSON.stringify(state, null, 2))
 }
 
-// `loadState` collapses "no file", "file present but unparseable", and "file present but carrying an
-// invalid `deferredQuestions`" to the same null. That is safe for a caller whose answer changes
-// nothing else when it turns out wrong — but not for one whose answer is acted on as fact:
+const STATE_LOCK_WAIT_MS = 10_000
+const STATE_LOCK_POLL_MS = 25
+
+export const stateLockPath = (sessionId: string): string => `${stateFilePath(sessionId)}.lock`
+
+// DASHBOARD_STATE_LOCK_WAIT_MS overrides the 10 s wait bound; a test sets it to reach the timeout
+// without waiting it out.
+const stateLockWaitMs = (): number => {
+  const override = Number(process.env.DASHBOARD_STATE_LOCK_WAIT_MS)
+  return Number.isFinite(override) && override > 0 ? override : STATE_LOCK_WAIT_MS
+}
+
+// Three ways to read the node's state, apply `change` and save the result under the node's lock, so
+// two processes changing it at once cannot drop each other's change. `change` returns null to leave
+// the file as it is, and must not call back into any of them. They differ in what a lock that never
+// frees does:
+// - updateState writes anyway, after reporting it. Only a caller that runs after a board call has
+//   already succeeded uses it: dropping its record would lose that item.
+// - updateStateOrRefuse changes nothing, reports it and requests a non-zero exit. Only a caller that
+//   makes no board call, before or after its write, uses it: a refusal loses nothing, since the user
+//   can run the command again.
+// - updateStateIfLockClaimed changes nothing and returns undefined when this process cannot claim
+//   the lock in time, for a best-effort change the next run repeats.
+export const updateState = <Next extends DashboardSessionState | null>(
+  sessionId: string,
+  change: (current: DashboardSessionState | null) => Next
+): Next => {
+  const saved = updateStateIfLockClaimed(sessionId, change)
+  if (saved !== undefined) {
+    return saved
+  }
+
+  process.stderr.write(
+    'dashboard: the session state is locked by another writer — updating it without the lock\n'
+  )
+  return applyChange(sessionId, change)
+}
+
+export const updateStateOrRefuse = <Next extends DashboardSessionState | null>(
+  sessionId: string,
+  change: (current: DashboardSessionState | null) => Next
+): Next | null => {
+  const saved = updateStateIfLockClaimed(sessionId, change)
+  if (saved !== undefined) {
+    return saved
+  }
+
+  process.stderr.write(
+    'dashboard: the session state is locked by another writer — nothing was changed; run the command again\n'
+  )
+  setRequestedExitCode(1)
+  return null
+}
+
+export const updateStateIfLockClaimed = <Next extends DashboardSessionState | null>(
+  sessionId: string,
+  change: (current: DashboardSessionState | null) => Next
+): Next | undefined => {
+  const lockPath = stateLockPath(sessionId)
+  if (!claimLockWithin(lockPath, 'dashboard state', stateLockWaitMs(), STATE_LOCK_POLL_MS)) {
+    return undefined
+  }
+
+  try {
+    return applyChange(sessionId, change)
+  } finally {
+    releaseLockAt(lockPath)
+  }
+}
+
+const applyChange = <Next extends DashboardSessionState | null>(
+  sessionId: string,
+  change: (current: DashboardSessionState | null) => Next
+): Next => {
+  const next = change(loadState(sessionId))
+  if (next !== null) {
+    saveState(sessionId, next)
+  }
+  return next
+}
+
+// True for a file that is present and any of: unreadable, unparseable, carrying an invalid
+// `deferredQuestions`, carrying a `registered` or `openItemIds` of the wrong shape
+// (`loadBearingFieldIsCorrupt`), or carrying an invalid `deferredIdCounter`. An absent file is not
+// corrupt. This is the one list of the cases; callers point here rather than restating it.
+//
+// `loadState` collapses "no file" and the first four to the same null; for an invalid
+// `deferredIdCounter` it returns the state anyway — with the field dropped when it is not a number,
+// and kept as-is when it is a number `deferredIdCounterIsCorrupt` rejects (negative, fractional, or
+// not a safe integer). That is safe for a caller whose answer changes nothing else when it turns
+// out wrong — but not for one whose answer is acted on as fact:
 // `runItemListDeferred` prints `[]` for a corrupt file exactly as it would for a genuinely empty
 // queue, and shipped procedures (team-cleanup, pr-lifecycle) branch on `[]` to skip a flush entirely.
 // The criterion a caller needs is not "does it write back through `saveState`" (the shape) but "can

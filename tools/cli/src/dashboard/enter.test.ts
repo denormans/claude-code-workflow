@@ -9,6 +9,7 @@ import {
   chmodSync,
   mkdirSync,
 } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 
@@ -1474,4 +1475,48 @@ test('runEnter: a conversation node can be named by the first workflow enter wit
   const registers = readCalls(tmpDir).filter((c) => c.startsWith('session register'))
   assert.equal(registers.length, 2)
   assert.ok(registers[1]!.includes('--title=Real title'))
+})
+
+// The pre-check at the top of runEnter sees a readable file; the file turns shape-invalid only
+// while the call waits for the node's state lock, so only the check inside the locked update can
+// refuse. loadState still returns an object for it, so a save would replace the file.
+test('runEnter: a state file that turns shape-invalid while the call waits for the lock is refused, not replaced', async () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0)
+  runEnter('FLOW-112', 'implementation', 'My Story')
+  const nodeId = registryNodeByKey(rawId, 'FLOW-112')!.internalId
+  const shapeInvalid =
+    '{"registered":true,"phase":"implementation","openItemIds":[],"deferredIdCounter":1.5}'
+  const readyPath = join(tmpDir, 'holder-ready')
+  const holder = spawn(
+    process.execPath,
+    [
+      '--experimental-transform-types',
+      join(import.meta.dirname, 'corrupt-race.child.ts'),
+      nodeId,
+      readyPath,
+      shapeInvalid,
+    ],
+    { stdio: 'inherit' }
+  )
+  const exited = new Promise<number | null>((resolve) => {
+    holder.on('error', () => resolve(null))
+    holder.on('close', (code) => resolve(code))
+  })
+  const deadline = Date.now() + 15_000
+  while (!existsSync(readyPath)) {
+    if (Date.now() > deadline) {
+      holder.kill()
+      throw new Error('the lock holder did not signal readiness in time')
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+
+  const stderr = captureStderr(() =>
+    runEnter('FLOW-112', 'pr-feedback', 'My Story', undefined, undefined, true)
+  )
+
+  assert.equal(await exited, 0)
+  assert.ok(stderr.includes('refusing to enter'), `stderr explains the refusal: ${stderr}`)
+  assert.equal(exitCodeIsError(), true)
+  assert.equal(readFileSync(stateFilePath(nodeId), 'utf8'), shapeInvalid)
 })

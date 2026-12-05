@@ -27,14 +27,19 @@ record_wait() {
 }
 
 # Records how the turn ended on the session's board node: finished, with its last message.
-# Before record_wait, so a teammate leaves its lead's busy list before its own wait is recorded. Not
-# for an in-process subagent, whose Stop is not the session's. Failures are swallowed.
+# Before record_wait, so a teammate leaves its lead's busy list before its own wait is recorded.
+# Failures are swallowed.
 record_turn_end() {
-  [[ -n "$AGENT_ID" ]] && return 0
   printf '%s' "$INPUT" | "${PLUGIN_ROOT}/bin/dashboard" session turn-end --outcome finished --session "$SESSION_ID" >/dev/null 2>&1 || true
 }
 
 [[ -z "$SESSION_ID" ]] && exit 0
+
+# A payload with an agent_id is a subagent's or an in-process teammate's stop, never the session's:
+# none of what follows (the failed-turn record, the Stop gate, the turn outcome, the wait) belongs to
+# it. Claude Code sends such stops as SubagentStop today; this keeps a change there from reaching the
+# lead's state.
+[[ -n "$AGENT_ID" ]] && exit 0
 
 # A turn that reached Stop succeeded: on every Stop path it is recorded as succeeded and clears the
 # failed-turn record, unless its prompt is provably older than the failed one.

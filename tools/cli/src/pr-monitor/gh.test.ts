@@ -963,6 +963,163 @@ test('a repeated check name keeps the worse status, not the last one (FLOW-226)'
   )
 })
 
+// --- FLOW-481: a check that ended without passing is a failure, not pending ---
+
+const checksOf = (states: Record<string, string>): ReturnType<typeof fetchCiChecks> =>
+  fetchCiChecks('1', 'owner/repo', () =>
+    JSON.stringify(Object.entries(states).map(([name, state]) => ({ name, state })))
+  )
+
+test('a cancelled, timed-out or otherwise ended check reads as a failure (FLOW-481)', () => {
+  const result = checksOf({
+    cancelled: 'CANCELLED',
+    timedOut: 'TIMED_OUT',
+    error: 'ERROR',
+    actionRequired: 'ACTION_REQUIRED',
+    startupFailure: 'STARTUP_FAILURE',
+    stale: 'STALE',
+    failure: 'FAILURE',
+  })
+
+  assert.equal(result.fetchFailed, false, 'the read itself failed')
+  assert.deepEqual(
+    { ...result.checks },
+    {
+      cancelled: 'failure',
+      timedOut: 'failure',
+      error: 'failure',
+      actionRequired: 'failure',
+      startupFailure: 'failure',
+      stale: 'failure',
+      failure: 'failure',
+    }
+  )
+  assert.deepEqual(
+    { ...result.checkEndings },
+    {
+      cancelled: 'cancelled',
+      timedOut: 'timed-out',
+      error: 'error',
+      actionRequired: 'action-required',
+      startupFailure: 'startup-failure',
+      stale: 'stale',
+    }
+  )
+})
+
+test('a check that has not ended yet still reads as pending (FLOW-481)', () => {
+  const result = checksOf({
+    queued: 'QUEUED',
+    inProgress: 'IN_PROGRESS',
+    pending: 'PENDING',
+    expected: 'EXPECTED',
+    waiting: 'WAITING',
+    requested: 'REQUESTED',
+    unknown: 'SOMETHING_NEW',
+  })
+
+  assert.equal(result.fetchFailed, false, 'the read itself failed')
+  assert.deepEqual(
+    { ...result.checks },
+    {
+      queued: 'pending',
+      inProgress: 'pending',
+      pending: 'pending',
+      expected: 'pending',
+      waiting: 'pending',
+      requested: 'pending',
+      unknown: 'pending',
+    }
+  )
+  assert.deepEqual({ ...result.checkEndings }, {})
+})
+
+test('a plain failure under a repeated name leaves no other ending in the detail (FLOW-481)', () => {
+  const failedThenCancelled = fetchCiChecks('1', 'owner/repo', () =>
+    JSON.stringify([
+      { name: 'build', state: 'FAILURE' },
+      { name: 'build', state: 'CANCELLED' },
+    ])
+  )
+  const cancelledThenFailed = fetchCiChecks('1', 'owner/repo', () =>
+    JSON.stringify([
+      { name: 'build', state: 'CANCELLED' },
+      { name: 'build', state: 'FAILURE' },
+    ])
+  )
+
+  for (const read of [failedThenCancelled, cancelledThenFailed]) {
+    assert.equal(read.fetchFailed, false, 'the read itself failed')
+    assert.deepEqual({ ...read.checks }, { build: 'failure' })
+  }
+  assert.deepEqual({ ...failedThenCancelled.checkEndings }, {})
+  assert.deepEqual({ ...cancelledThenFailed.checkEndings }, {})
+})
+
+test('a failing check reports the sorted links of its failing entries only (FLOW-481)', () => {
+  const result = fetchCiChecks('1', 'owner/repo', () =>
+    JSON.stringify([
+      { name: 'build', state: 'CANCELLED', link: 'https://github.com/o/r/actions/runs/7/job/2' },
+      { name: 'build', state: 'FAILURE', link: 'https://github.com/o/r/actions/runs/7/job/1' },
+      { name: 'build', state: 'SUCCESS', link: 'https://github.com/o/r/actions/runs/8/job/3' },
+      { name: 'lint', state: 'SUCCESS', link: 'https://github.com/o/r/actions/runs/8/job/4' },
+    ])
+  )
+
+  assert.equal(result.fetchFailed, false, 'the read itself failed')
+  assert.deepEqual(result.failureLinks, {
+    build:
+      'https://github.com/o/r/actions/runs/7/job/1 https://github.com/o/r/actions/runs/7/job/2',
+  })
+})
+
+test('a check named after an Object.prototype key is read as an ordinary check (FLOW-481)', () => {
+  const result = fetchCiChecks('1', 'owner/repo', () =>
+    JSON.stringify([
+      { name: 'build', state: 'FAILURE', link: 'https://github.com/o/r/actions/runs/7/job/1' },
+      {
+        name: 'constructor',
+        state: 'CANCELLED',
+        link: 'https://github.com/o/r/actions/runs/7/job/2',
+      },
+    ])
+  )
+
+  assert.equal(result.fetchFailed, false, 'a check named constructor failed the whole read')
+  assert.deepEqual({ ...result.checks }, { build: 'failure', constructor: 'failure' })
+  assert.deepEqual({ ...result.checkEndings }, { constructor: 'cancelled' })
+  assert.deepEqual(
+    { ...result.failureLinks },
+    {
+      build: 'https://github.com/o/r/actions/runs/7/job/1',
+      constructor: 'https://github.com/o/r/actions/runs/7/job/2',
+    }
+  )
+})
+
+test('a cancelled check on a watched PR wakes the session with CI_FAILURE (FLOW-481)', () => {
+  const read = checksOf({ build: 'SUCCESS', test: 'CANCELLED' })
+  const previous: PrState = {
+    ...cleanBaseline(),
+    isDraft: false,
+    ciChecks: { build: 'success', test: 'pending' },
+    ciChecksFetchFailed: false,
+    headSha: 'sha1',
+  }
+  const current: PrState = {
+    ...previous,
+    ciChecks: read.checks,
+    ciCheckEndings: read.checkEndings,
+    ciChecksFetchFailed: read.fetchFailed,
+  }
+
+  const failures = compareStates(previous, current).filter((c) => c.type === 'CI_FAILURE')
+  assert.deepEqual(
+    failures.map((c) => c.detail),
+    ['Check "test" failed (cancelled) (was: pending)']
+  )
+})
+
 test('fetchCiChecks reports an in-progress check whose workflow run has completed as stuck', () => {
   const run = (id: string): string => `https://github.com/acme/app/actions/runs/${id}/job/9`
   const payload = JSON.stringify([

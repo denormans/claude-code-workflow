@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 import { backgroundTasksFromStopPayload, runWait, watchedPrTasks } from './background-wait.ts'
-import { watchPr } from '../pr-monitor/state.ts'
+import { cleanBaseline, recordSelfReady, saveState, watchPr } from '../pr-monitor/state.ts'
 import { upsertRegistryNode } from './registry.ts'
 import { teammateTurnStarted } from './teammate-turns.ts'
 import { getRequestedExitCode, setRequestedExitCode } from '../runtime-exit-code.ts'
@@ -170,7 +170,7 @@ test('a payload of only teammates clears the wait instead of recording one', () 
   assert.equal(getRequestedExitCode(), 0)
 })
 
-test('a recorded wait includes each live busy teammate beside the payload’s own tasks', () => {
+test('a payload recorded while a teammate is busy clears the wait', () => {
   process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
   teammateTurnStarted(
     rawId,
@@ -184,9 +184,7 @@ test('a recorded wait includes each live busy teammate beside the payload’s ow
     JSON.stringify({ background_tasks: [{ type: 'shell', command: 'pnpm test' }] })
   )
 
-  assert.deepEqual(readCalls(), [
-    'session wait --id leaf-1 --tasks [{"type":"shell","label":"pnpm test"},{"type":"teammate","label":"impl"}]',
-  ])
+  assert.deepEqual(readCalls(), ['session wait --id leaf-1 --clear'])
 })
 
 test('watchedPrTasks names each watched PR', () => {
@@ -203,15 +201,9 @@ test('watchedPrTasks is empty with no store', () => {
   assert.deepEqual(watchedPrTasks(rawId), [])
 })
 
-test('runWait records a watched PR as a task beside the payload’s tasks and busy teammates', () => {
+test('runWait records a watched PR as a task beside the payload’s tasks', () => {
   process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
   watchPr('7', 'a/b')
-  teammateTurnStarted(
-    rawId,
-    'mate-1',
-    { leadSessionId: rawId, label: 'impl', pid: process.pid },
-    '2026-11-24T10:00:00.000Z'
-  )
 
   runWait(
     undefined,
@@ -219,7 +211,28 @@ test('runWait records a watched PR as a task beside the payload’s tasks and bu
   )
 
   assert.deepEqual(readCalls(), [
-    'session wait --id leaf-1 --tasks [{"type":"shell","label":"pnpm test"},{"type":"pr-monitor","label":"a/b#7"},{"type":"teammate","label":"impl"}]',
+    'session wait --id leaf-1 --tasks [{"type":"shell","label":"pnpm test"},{"type":"pr-monitor","label":"a/b#7"}]',
+  ])
+})
+
+test('runWait leaves a watched PR that owes the user an item out of the wait', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  watchPr('7', 'a/b')
+  watchPr('3', 'a/b')
+  saveState('7', 'a/b', {
+    ...cleanBaseline(),
+    isDraft: true,
+    ciChecks: { build: 'success' },
+    ciChecksFetchFailed: false,
+  })
+
+  runWait(undefined, JSON.stringify({ background_tasks: [] }))
+  recordSelfReady('7', 'a/b')
+  runWait(undefined, JSON.stringify({ background_tasks: [] }))
+
+  assert.deepEqual(readCalls(), [
+    'session wait --id leaf-1 --tasks [{"type":"pr-monitor","label":"a/b#3"}]',
+    'session wait --id leaf-1 --tasks [{"type":"pr-monitor","label":"a/b#3"},{"type":"pr-monitor","label":"a/b#7"}]',
   ])
 })
 
@@ -381,7 +394,7 @@ test('a clear bounded before the Stop keeps the Stop record for the next teammat
   assert.deepEqual(teammateTurnStartsAfterStopAndClear(before), [
     `session wait --id leaf-1 --tasks ${SHELL_TASKS}`,
     `session wait --id leaf-1 --clear --recorded-before ${before}`,
-    `session wait --id leaf-1 --tasks [{"type":"shell","label":"pnpm test"},{"type":"teammate","label":"impl"}]`,
+    'session wait --id leaf-1 --clear',
   ])
 })
 

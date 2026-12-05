@@ -91,6 +91,34 @@ escape_for_json() {
     printf '%s' "$input"
 }
 
+# An in-process teammate shares its lead's session id, so the commands that record its own state
+# need its agent id (FLOW-484). An agent that can't be identified is told too, since the edit gate
+# checks it the same way. The text is the same on every run for one agent: Claude Code adds
+# SubagentStart context again only when the agent's context no longer holds it. Prints nothing for
+# the main agent, an ordinary sub-agent, or when jq or the helper is missing.
+agent_id_block() {
+    local input actor_lib text escaped
+    actor_lib="${SCRIPT_DIR}/lib/actor.sh"
+
+    command -v jq >/dev/null 2>&1 || return 0
+    [[ -r "$actor_lib" ]] || return 0
+
+    input=$(cat)
+    source "$actor_lib" || return 0
+    identify_actor "$input"
+    if [[ ("$ACTOR_KIND" != "in-process-teammate" && "$ACTOR_KIND" != "unknown") || -z "$ACTOR_ID" ]]; then
+        return 0
+    fi
+
+    text="Your agent id is ${ACTOR_ID}. You share your team lead's session, so record your own workflow entry with it, before your first file edit:
+  workflow-state record-entry --phase <phase> --key \"<TICKET-ID>\" --agent \"${ACTOR_ID}\"
+Never run workflow-state bypass, or a dashboard session command other than status, key or heartbeat: they change your team lead's state."
+    escaped=$(escape_for_json "$text")
+
+    # The same literal \n separators as keep_it_simple_block: this hook writes its JSON by hand.
+    printf '%s' "<EXTREMELY_IMPORTANT>\n${escaped}\n</EXTREMELY_IMPORTANT>"
+}
+
 keep_it_simple_block=""
 if [[ -n "$keep_it_simple_content" ]]; then
     keep_it_simple_escaped=$(escape_for_json "$keep_it_simple_content")
@@ -98,12 +126,17 @@ if [[ -n "$keep_it_simple_content" ]]; then
 fi
 
 if [[ "$mode" == "subagent" ]]; then
-    [[ -z "$keep_it_simple_block" ]] && exit 0
+    subagent_context="$keep_it_simple_block"
+    agent_block=$(agent_id_block)
+    if [[ -n "$agent_block" ]]; then
+        subagent_context+="${subagent_context:+\n\n}${agent_block}"
+    fi
+    [[ -z "$subagent_context" ]] && exit 0
     cat <<EOF
 {
   "hookSpecificOutput": {
     "hookEventName": "SubagentStart",
-    "additionalContext": "${keep_it_simple_block}"
+    "additionalContext": "${subagent_context}"
   }
 }
 EOF

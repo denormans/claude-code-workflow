@@ -1,5 +1,6 @@
-import { test, beforeEach, afterEach } from 'node:test'
+import { test, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import {
   mkdtempSync,
   mkdirSync,
@@ -19,7 +20,7 @@ import { pollTargets } from './check.ts'
 import { upsertRegistryNode, registryFilePath } from '../dashboard/registry.ts'
 import { resolveSessionId } from '../dashboard/session-id.ts'
 import { load, sessionGlobalScope, sessionScope, storePath } from '../workflow-store/store.ts'
-import { storeDir } from '../pr-monitor/state.ts'
+import { recordSelfReady, storeDir } from '../pr-monitor/state.ts'
 
 // A stub ai-workflow-app that answers 'session list' with the given JSON; all other calls
 // emit '{}'. Mirrors mailbox.test.ts's writeAnswersStub/boardRow pattern.
@@ -478,6 +479,195 @@ test('stop-gate: blocks on a released item even when a background task is listed
   )
 
   assert.equal(gateWith(id, SHELL_TASK_PAYLOAD).split('\n')[0], 'block')
+})
+
+const plantPrState = (
+  id: string,
+  state: Record<string, unknown>,
+  updatedAt: string = new Date().toISOString()
+): void => {
+  const path = join(storeDir(id), 'state.json')
+  const store = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>
+  writeFileSync(path, JSON.stringify({ ...store, prs: { 'a/b#7': { state, updatedAt } } }))
+}
+
+const GREEN = { ciChecks: { build: 'success' }, ciChecksFetchFailed: false }
+const draftGreen = { ...GREEN, isDraft: true }
+const mergeReady = {
+  ...GREEN,
+  isDraft: false,
+  reviews: [{ author: 'reviewer', state: 'APPROVED' }],
+  fetchFailed: false,
+  unresolvedThreads: [],
+  mergeStateStatus: 'CLEAN',
+}
+const awaitingReview = { ...GREEN, isDraft: false, reviews: [], mergeStateStatus: 'BLOCKED' }
+
+const plantWatchedPr = (name: string, state: Record<string, unknown>): string => {
+  const id = plantLiveNode(name, watchedEntry)
+  plantPrState(id, state)
+  return id
+}
+
+const FLIP_ITEM = 'the flip-to-ready approval (PR Lifecycle CI_GREEN_ON_DRAFT handler)'
+const MERGE_ITEM = 'the merge item (PR Lifecycle MERGE_READY handler)'
+
+const assertOwedBlock = (out: string, item: string): void => {
+  assert.equal(
+    out,
+    'block\n' +
+      `A PR you watch is waiting on the user, so watching it is no wait: a/b#7 needs ${item}. ` +
+      'Post it with `dashboard item add --type approval` as that handler says, then end the ' +
+      'turn; never ask for it only in the terminal. If that handler holds the item back, for ' +
+      'example while rework after a rejected flip is in flight, keep working instead of ' +
+      "stopping. This reads the monitor's last poll, so if the PR has already moved on, re-read " +
+      'it. This gate releases after 2 attempts either way.'
+  )
+}
+
+test('stop-gate: blocks while a watched draft PR with green CI owes the flip-to-ready approval', () => {
+  const id = plantWatchedPr('owed-flip', draftGreen)
+
+  assertOwedBlock(gate(id), FLIP_ITEM)
+})
+
+test('stop-gate: blocks while a watched merge-ready PR owes the merge item', () => {
+  const id = plantWatchedPr('owed-merge', mergeReady)
+
+  assertOwedBlock(gate(id), MERGE_ITEM)
+})
+
+test('stop-gate: an unspent ready-ack drops the flip approval and no other item', () => {
+  const id = plantWatchedPr('owed-acked', draftGreen)
+  recordSelfReady('7', 'a/b')
+
+  assert.equal(gate(id), 'allow')
+
+  plantPrState(id, mergeReady)
+  assertOwedBlock(gate(id), MERGE_ITEM)
+})
+
+test('stop-gate: judges every watched PR by one read of the monitor store', () => {
+  const watched = {
+    ...watchedEntry,
+    'a/b#6': { ...watchedEntry['a/b#7'], prNumber: '6' },
+  }
+  const id = plantLiveNode('owed-one-read', watched)
+  const path = join(storeDir(id), 'state.json')
+  const updatedAt = new Date().toISOString()
+  const version = (six: Record<string, unknown>, seven: Record<string, unknown>): string =>
+    JSON.stringify({
+      watched,
+      prs: { 'a/b#6': { state: six, updatedAt }, 'a/b#7': { state: seven, updatedAt } },
+    })
+  const sevenOwes = version(awaitingReview, mergeReady)
+  const sixOwes = version(mergeReady, awaitingReview)
+  // The store changes after the second read. Every version has one PR owing an item.
+  const laterVersions = [sevenOwes, sevenOwes]
+  const nodeFs = createRequire(import.meta.url)('node:fs')
+  const realRead = nodeFs.readFileSync
+  const mocked = mock.method(nodeFs, 'readFileSync', (file: unknown, ...options: unknown[]) =>
+    file === path ? (laterVersions.shift() ?? sixOwes) : realRead(file, ...options)
+  )
+  syncBuiltinESMExports()
+  try {
+    assertOwedBlock(gate(id), MERGE_ITEM)
+  } finally {
+    mocked.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
+test('stop-gate: an unparseable ready-ack still blocks on the owed flip approval', () => {
+  const id = plantWatchedPr('owed-bad-ack', draftGreen)
+  const path = join(storeDir(id), 'state.json')
+  const store = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>
+  writeFileSync(path, JSON.stringify({ ...store, selfReady: { 'a/b#7': 'not-a-time' } }))
+
+  assertOwedBlock(gate(id), FLIP_ITEM)
+})
+
+test('stop-gate: a PR that becomes owed re-arms a gate exhausted on the keep-working block', () => {
+  const id = plantLiveNode('owed-rearm', {})
+  for (let attempt = 1; attempt <= MAX_BLOCKS; attempt++) {
+    assert.equal(decision(id), 'block')
+  }
+  assert.equal(gate(id), 'allow')
+
+  plantWatchedPr('owed-rearm', draftGreen)
+
+  assertOwedBlock(gate(id), FLIP_ITEM)
+})
+
+test('stop-gate: a conversation node blocks while a watched PR owes an item', () => {
+  const id = plantWatchedPr('owed-conversation', draftGreen)
+  saveDashboardState(id, { registered: true, phase: 'conversation', openItemIds: [] })
+
+  assertOwedBlock(gate(id), FLIP_ITEM)
+})
+
+test('stop-gate: still allows a watched PR that is out of draft and waiting on a review', () => {
+  const id = plantWatchedPr('owed-none-review', awaitingReview)
+
+  assert.equal(gate(id), 'allow')
+})
+
+test('stop-gate: still allows a watched draft PR whose checks are pending', () => {
+  const id = plantWatchedPr('owed-none-pending', {
+    isDraft: true,
+    ciChecks: { build: 'pending' },
+    ciChecksFetchFailed: false,
+  })
+
+  assert.equal(gate(id), 'allow')
+})
+
+test('stop-gate: an open item allows the stop even while a watched PR owes one', () => {
+  const id = plantWatchedPr('owed-open-item', draftGreen)
+  saveDashboardState(id, { registered: true, phase: 'review', openItemIds: ['item-1'] })
+
+  assert.equal(gate(id), 'allow')
+})
+
+test('stop-gate: a busy teammate does not release the stop while a watched PR owes an item', () => {
+  const id = plantWatchedPr('owed-teammate', draftGreen)
+  plantTeammateTurns(id, {
+    'mate-1': { label: 'impl', pid: process.pid, startedAt: STARTED_AT },
+  })
+
+  assertOwedBlock(gate(id), FLIP_ITEM)
+})
+
+test('stop-gate: a background task does not release the stop while a watched PR owes an item', () => {
+  const id = plantWatchedPr('owed-background', draftGreen)
+
+  assertOwedBlock(gateWith(id, SHELL_TASK_PAYLOAD), FLIP_ITEM)
+})
+
+test('stop-gate: the owed-item block releases after MAX_BLOCKS attempts', () => {
+  const id = plantWatchedPr('owed-bound', draftGreen)
+
+  for (let attempt = 1; attempt <= MAX_BLOCKS; attempt++) {
+    assertOwedBlock(gate(id), FLIP_ITEM)
+  }
+
+  assert.equal(gate(id), 'allow')
+})
+
+test('stop-gate: a watched PR with no saved state still allows', () => {
+  const id = plantLiveNode('owed-no-state', watchedEntry)
+
+  assert.equal(gate(id), 'allow')
+})
+
+test('stop-gate: a watched PR whose saved state is stale or has an unparseable time owes nothing', () => {
+  const id = plantLiveNode('owed-stale-state', watchedEntry)
+
+  plantPrState(id, draftGreen, '2026-01-01T00:00:00.000Z')
+  assert.equal(gate(id), 'allow')
+
+  plantPrState(id, draftGreen, '2026-99-99T00:00:00.000Z')
+  assert.equal(gate(id), 'allow')
 })
 
 test('stop-gate: a conversation node with a released item still blocks', () => {

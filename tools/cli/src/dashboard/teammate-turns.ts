@@ -7,22 +7,35 @@ import {
   storePath,
 } from '../workflow-store/store.ts'
 import type { BackgroundTask } from './background-wait.ts'
+import { busyInProcessLabels } from './in-process-team.ts'
 import type { TeammateIdentity } from './lead.ts'
-import { invokeDashboardBin, resolveDashboardBin } from './invoke.ts'
+import { flagValueArgs, invokeDashboardBin, resolveDashboardBin } from './invoke.ts'
 import { loadRegistry, registryLeaves } from './registry.ts'
 
-// A lead's busy teammates and its own last stop tasks, kept in the lead's session scope. The engine
-// reports an idle teammate as running, so the lead learns which teammates are busy from the
-// teammates' own turn starts and ends instead of from its Stop payload.
+// A lead's busy teammates, its own last stop tasks and its last `finished` outcome, kept in the
+// lead's session scope. In-process teammates have no turn starts or ends of their own here: the
+// wake mod's team sync saves them (in-process-team.ts), and a running member counts as busy exactly
+// as a pane teammate's open turn does. The engine reports an idle teammate as running, so the lead
+// learns which teammates are busy from the teammates' own turn starts and ends instead of from its
+// Stop payload.
+// While a lead at rest has a busy teammate, its own leaves carry no wait and no `finished` outcome.
+// The board then derives `working` for the card: with neither, `deriveStatus` (ai-review-tool
+// `packages/core/src/board/status.ts`) falls through to the last-activity test, and a teammate's
+// heartbeat keeps the lead's leaves active (`runHeartbeat`, lifecycle.ts). The last busy teammate's
+// turn end records both again.
 
 const TEAMMATES_FILE = 'teammate-turns.json'
 const STOP_TASKS_FILE = 'stop-tasks.json'
+const FINISHED_FILE = 'finished-outcome.json'
+const FAILED_FILE = 'failed-outcome.json'
 const LOCK_FILE = 'teammate-turns.lock'
-// A holder of the lock makes one board call per own leaf, 5s each (DASHBOARD_INVOKE_TIMEOUT_MS), so
-// 15s covers a lead with three leaves. hooks/wake.ts sizes its turn-start timeout from this.
-const LOCK_WAIT_MS = 15_000
+// A holder of the lock makes up to three board calls per own leaf, a wait, an outcome and a failed
+// outcome recorded again, 5s each (DASHBOARD_INVOKE_TIMEOUT_MS), so 45s covers a lead with three
+// leaves, and one `ps` start-time read (PS_TIMEOUT_MS, 10s, process-table.ts) while re-recording
+// adds 10s: 45 + 10 = 55s. hooks/wake.ts sizes its turn-start, wait-clear and teammates-sync
+// timeouts from this.
+const LOCK_WAIT_MS = 55_000
 const LOCK_POLL_MS = 50
-export const TEAMMATE_TASK_TYPE = 'teammate'
 
 interface TeammateTurn {
   label: string
@@ -34,6 +47,23 @@ interface TeammateTurn {
 interface StopTasks {
   at: string
   tasks: BackgroundTask[]
+}
+
+// The lead's `finished` outcome for the turn that ended at `at`, with the message it carries.
+// `recorded` is false while a busy teammate keeps it off the lead's leaves. `boardAt` is an instant
+// taken just after the board last had the outcome recorded or cleared, and bounds the next clear.
+interface FinishedOutcome {
+  at: string
+  message?: string
+  recorded: boolean
+  boardAt: string
+}
+
+// The lead's `failed` outcome for the turn that ended at `at`, with the message it carries. Its own
+// file, so no rewrite of the finished record can replace it.
+interface FailedMarker {
+  at: string
+  message?: string
 }
 
 /**
@@ -56,7 +86,7 @@ export const teammateTurnStarted = (
 
     turns[teammateId] = { label: identity.label, pid: identity.pid, startedAt }
     writeTurns(leadId, turns)
-    rerecordLeadWait(leadId, turns)
+    rerecordLead(leadId, turns)
   })
 
 /**
@@ -78,30 +108,83 @@ export const teammateTurnEnded = (
     }
     turns[teammateId] = { ...entry, endedAt }
     writeTurns(leadId, turns)
-    rerecordLeadWait(leadId, turns)
+    rerecordLead(leadId, turns)
   })
 
 /**
  * The lead's own Stop (runWait): keeps `tasks` so a teammate's turn change can rebuild the lead's
- * wait, and records them with each live busy teammate appended on the lead's own leaves. The read
- * and the record are one locked step, so no teammate re-record lands between them.
+ * wait, and records them on the lead's own leaves unless a live teammate is busy, when the wait is
+ * cleared instead. The read and the record are one locked step, so no teammate re-record lands
+ * between them.
  */
 export const leadStopped = (leadId: string, tasks: BackgroundTask[]): void =>
   withLeadLock(leadId, () => {
     const stop: StopTasks = { at: new Date().toISOString(), tasks }
     atomicWrite(storePath(sessionGlobalScope(leadId), STOP_TASKS_FILE), `${JSON.stringify(stop)}\n`)
-    recordLeadWait(leadId, [...tasks, ...teammateTasks(liveTurns(readTurns(leadId)))])
+    recordLeadWait(leadId, hasBusyTeammate(leadId, liveTurns(readTurns(leadId))) ? [] : tasks)
   })
 
 /**
- * A turn of this session started: its last stop tasks no longer describe it. When they are removed,
- * the wait on its own leaves is cleared in the same locked step, without a recorded-before bound:
- * every wait on the node came from that Stop or from a teammate re-record built on it, and a
- * re-record that ran after the turn's start would otherwise survive a bounded clear. A re-record
- * that waited on the lock then finds no stop tasks and records nothing.
+ * The lead's turn finished with `message` (runTurnEnd): the outcome is kept so a teammate's turn
+ * change can withhold or restore it, and recorded on the lead's own leaves unless a live teammate
+ * is busy; the new turn has finished, so an earlier `failed` marker is removed. One locked step,
+ * like leadStopped. A lock that cannot be claimed records nothing.
+ */
+export const leadTurnFinished = (leadId: string, message: string | undefined): void =>
+  withLeadLock(leadId, () => {
+    const at = new Date().toISOString()
+    const isBusy = hasBusyTeammate(leadId, liveTurns(readTurns(leadId)))
+    rmSync(storePath(sessionGlobalScope(leadId), FAILED_FILE), { force: true })
+    if (!isBusy) {
+      recordOwnFinished(leadId, message)
+    }
+
+    writeFinished(leadId, { at, message, recorded: !isBusy, boardAt: new Date().toISOString() })
+  })
+
+/**
+ * The lead's turn failed with `message` (runTurnEnd): a marker is written first, and then `record`
+ * writes the failed outcome on the board. Every outcome write of a teammate re-record reads the
+ * marker afterwards (rerecordLead), so the failed outcome is the last write whatever the order.
+ * Under the lead lock when it can be claimed, and without it when it cannot: a failed outcome is
+ * never dropped.
+ */
+export const leadTurnFailed = (
+  leadId: string,
+  message: string | undefined,
+  record: () => void
+): void => {
+  const markAndRecord = (): void => {
+    writeFailed(leadId, { at: new Date().toISOString(), message })
+    record()
+  }
+
+  if (!tryLeadLock(leadId, markAndRecord)) {
+    markAndRecord()
+  }
+}
+
+/**
+ * A turn of this session started: its last stop tasks and its last `finished` or `failed` outcome
+ * records no longer describe it. When the stop tasks are removed, the wait on its own leaves is
+ * cleared in the same locked step, without a recorded-before bound: every wait on the node came
+ * from that Stop or from a teammate re-record built on it, and a re-record that ran after the
+ * turn's start would otherwise survive a bounded clear. A re-record that waited on the lock then
+ * finds none of them and records nothing. The outcome on the board is cleared by the turn start
+ * itself (runTurnStart), so removing the outcome files makes no board call.
  */
 export const forgetLeadStopTasks = (leadId: string, startedAt: string): void =>
   withLeadLock(leadId, () => {
+    const finished = readFinished(leadId)
+    if (finished !== undefined && finished.at < startedAt) {
+      rmSync(storePath(sessionGlobalScope(leadId), FINISHED_FILE), { force: true })
+    }
+
+    const failed = readFailed(leadId)
+    if (failed !== undefined && failed.at < startedAt) {
+      rmSync(storePath(sessionGlobalScope(leadId), FAILED_FILE), { force: true })
+    }
+
     const stop = readStopTasks(leadId)
     if (stop === undefined || stop.at >= startedAt) {
       return
@@ -132,6 +215,30 @@ export const clearLeadWait = (leadId: string, recordedBefore?: string): void =>
     clearOwnLeaves(leadId, recordedBefore)
   })
 
+export type LeadTeamUpdate = 'saved' | 'unchanged' | 'locked'
+
+/**
+ * Runs `body` under the lead lock and, when it reports a change, re-records the lead's own leaves
+ * as a teammate turn change does. For the in-process team sync, so the busy state it saves and
+ * the board record built on it are one locked step. A lock that cannot be claimed changes nothing.
+ * `saved` when `body` reported a change, `unchanged` when it did not, and `locked` when the lock
+ * could not be claimed and `body` never ran.
+ */
+export const updateLeadTeam = (leadId: string, body: () => boolean): LeadTeamUpdate => {
+  let isChanged = false
+  const didRun = tryLeadLock(leadId, () => {
+    isChanged = body()
+    if (isChanged) {
+      rerecordLead(leadId, liveTurns(readTurns(leadId)))
+    }
+  })
+  if (!didRun) {
+    return 'locked'
+  }
+
+  return isChanged ? 'saved' : 'unchanged'
+}
+
 /**
  * The process ids of this lead's teammates that have a turn recorded in the turn list their own turn
  * starts and ends write. An absent list means no teammate has recorded a turn yet. null when the
@@ -157,20 +264,58 @@ export const startedTeammatePids = (leadId: string): Set<number> | null => {
  * process still running. Read without the lock, for a reader that only decides whether the lead
  * has a wait (the Stop gate); every writer replaces the file whole, so a read sees one version or
  * the other. An absent, unreadable or malformed list reads as none: the caller treats a busy
- * teammate as a reason to stop quietly, so an unknown list must not grant one.
+ * teammate as a reason to stop quietly, so an unknown list must not grant one. In-process members
+ * count when the snapshot's owner process is alive and the member is running.
  */
 export const busyTeammateLabels = (leadId: string): string[] =>
-  teammateTasks(liveTurns(readTurns(leadId)))
-    .map((task) => task.label)
-    .sort()
+  [
+    ...busyTurns(liveTurns(readTurns(leadId))).map((turn) => turn.label),
+    ...busyInProcessLabels(leadId),
+  ].sort()
 
-const rerecordLeadWait = (leadId: string, turns: Record<string, TeammateTurn>): void => {
+// Re-records the lead's own leaves from what this module saved: stop tasks and a `finished` record,
+// each present only if some turn saved it and nothing removed it since, so either can be absent
+// (a turn that saved none, a lock claim that was skipped, a turn start that removed them) and then
+// is left alone. Either can also belong to an earlier turn than the lead's current one, while that
+// turn start's forget is queued on the lock or was skipped, and the leaves are then re-recorded
+// from it. While a teammate is busy the leaves carry no wait, and a `finished` outcome is cleared
+// and marked withheld; when none is busy the stop tasks are recorded and a withheld outcome is
+// recorded again. A `failed` marker (leadTurnFailed) means no outcome is touched.
+//
+// The clear carries `--recorded-before` the record's `boardAt` (ai-review-tool
+// `packages/services/src/sessions/turn-outcome.ts`, `clearTurnOutcome`'s `recordedBefore`), so the
+// board keeps a `failed` outcome recorded later. After its outcome write this re-reads the marker
+// and, if there is one, records `failed` again. leadTurnFailed writes the marker and then records
+// `failed`: if the marker came before the re-read, `failed` is written after this write; if the
+// re-read came first, this write came before the marker, which came before the failed record.
+// Either way `failed` is the last write.
+const rerecordLead = (leadId: string, turns: Record<string, TeammateTurn>): void => {
   const stop = readStopTasks(leadId)
-  if (stop === undefined) {
+  const finished = readFinished(leadId)
+  if (stop === undefined && finished === undefined) {
     return
   }
 
-  recordLeadWait(leadId, [...stop.tasks, ...teammateTasks(turns)])
+  const isBusy = hasBusyTeammate(leadId, turns)
+  if (stop !== undefined) {
+    recordLeadWait(leadId, isBusy ? [] : stop.tasks)
+  }
+
+  if (finished === undefined || finished.recorded !== isBusy || readFailed(leadId) !== undefined) {
+    return
+  }
+
+  if (isBusy) {
+    clearOwnOutcome(leadId, finished.boardAt)
+  } else {
+    recordOwnFinished(leadId, finished.message)
+  }
+
+  writeFinished(leadId, { ...finished, recorded: !isBusy, boardAt: new Date().toISOString() })
+  const failed = readFailed(leadId)
+  if (failed !== undefined) {
+    recordOwnFailed(leadId, failed.message)
+  }
 }
 
 // Records `tasks` as the wait on the lead's own leaves, or clears it when there are none.
@@ -191,21 +336,57 @@ const clearOwnLeaves = (leadId: string, recordedBefore?: string): void =>
     recordedBefore === undefined ? ['--clear'] : ['--clear', '--recorded-before', recordedBefore]
   )
 
-const waitOnOwnLeaves = (leadId: string, flags: string[]): void => {
+const waitOnOwnLeaves = (leadId: string, flags: string[]): void =>
+  onOwnLeaves(leadId, (leaf) => ['session', 'wait', '--id', leaf, ...flags])
+
+const recordOwnFinished = (leadId: string, message: string | undefined): void =>
+  recordOwnOutcome(leadId, 'finished', message)
+
+const recordOwnFailed = (leadId: string, message: string | undefined): void =>
+  recordOwnOutcome(leadId, 'failed', message)
+
+const recordOwnOutcome = (
+  leadId: string,
+  outcome: 'finished' | 'failed',
+  message: string | undefined
+): void =>
+  onOwnLeaves(leadId, (leaf) => [
+    'session',
+    'turn',
+    '--id',
+    leaf,
+    '--outcome',
+    outcome,
+    ...(message === undefined ? [] : flagValueArgs('--message', message)),
+  ])
+
+const clearOwnOutcome = (leadId: string, recordedBefore: string): void =>
+  onOwnLeaves(leadId, (leaf) => [
+    'session',
+    'turn',
+    '--id',
+    leaf,
+    '--clear',
+    '--recorded-before',
+    recordedBefore,
+  ])
+
+const onOwnLeaves = (leadId: string, args: (leaf: string) => string[]): void => {
   const bin = resolveDashboardBin()
   if (bin === null) {
     return
   }
 
   for (const leaf of registryLeaves(loadRegistry(leadId))) {
-    invokeDashboardBin(bin, ['session', 'wait', '--id', leaf.internalId, ...flags], { quiet: true })
+    invokeDashboardBin(bin, args(leaf.internalId), { quiet: true })
   }
 }
 
-const teammateTasks = (turns: Record<string, TeammateTurn>): BackgroundTask[] =>
-  Object.values(turns)
-    .filter((turn) => turn.endedAt === undefined)
-    .map((turn) => ({ type: TEAMMATE_TASK_TYPE, label: turn.label }))
+const busyTurns = (turns: Record<string, TeammateTurn>): TeammateTurn[] =>
+  Object.values(turns).filter((turn) => turn.endedAt === undefined)
+
+const hasBusyTeammate = (leadId: string, turns: Record<string, TeammateTurn>): boolean =>
+  busyTurns(turns).length > 0 || busyInProcessLabels(leadId).length > 0
 
 // An entry whose teammate process has exited is dropped: the fact is read now, never scheduled. A
 // teammate interrupted mid-turn fires no Stop, so it stays on its lead's node until its next turn
@@ -245,6 +426,32 @@ const readStopTasks = (leadId: string): StopTasks | undefined => {
   return isStopTasks(parsed) ? parsed : undefined
 }
 
+const readFinished = (leadId: string): FinishedOutcome | undefined => {
+  const read = readClassified(storePath(sessionGlobalScope(leadId), FINISHED_FILE))
+  if (read.kind !== 'content') {
+    return undefined
+  }
+
+  const parsed = parseJson(read.content)
+  return isFinished(parsed) ? parsed : undefined
+}
+
+const writeFinished = (leadId: string, finished: FinishedOutcome): void =>
+  atomicWrite(storePath(sessionGlobalScope(leadId), FINISHED_FILE), `${JSON.stringify(finished)}\n`)
+
+const readFailed = (leadId: string): FailedMarker | undefined => {
+  const read = readClassified(storePath(sessionGlobalScope(leadId), FAILED_FILE))
+  if (read.kind !== 'content') {
+    return undefined
+  }
+
+  const parsed = parseJson(read.content)
+  return isFailed(parsed) ? parsed : undefined
+}
+
+const writeFailed = (leadId: string, failed: FailedMarker): void =>
+  atomicWrite(storePath(sessionGlobalScope(leadId), FAILED_FILE), `${JSON.stringify(failed)}\n`)
+
 // Text that is not JSON reads like JSON of the wrong shape: the caller's shape check refuses it.
 const parseJson = (content: string): unknown => {
   try {
@@ -254,7 +461,7 @@ const parseJson = (content: string): unknown => {
   }
 }
 
-// DASHBOARD_TEAMMATE_TURNS_LOCK_WAIT_MS overrides the 15 s wait bound; a test sets it to reach the
+// DASHBOARD_TEAMMATE_TURNS_LOCK_WAIT_MS overrides the 55 s wait bound; a test sets it to reach the
 // timeout without waiting it out.
 const lockWaitMs = (): number => {
   const override = Number(process.env.DASHBOARD_TEAMMATE_TURNS_LOCK_WAIT_MS)
@@ -264,10 +471,15 @@ const lockWaitMs = (): number => {
 // A lock it cannot claim in time means another writer is stuck; the change is dropped rather than
 // written unlocked.
 const withLeadLock = (leadId: string, body: () => void): void => {
+  tryLeadLock(leadId, body)
+}
+
+// Runs `body` under the lead lock and returns whether it ran.
+const tryLeadLock = (leadId: string, body: () => void): boolean => {
   const lockPath = storePath(sessionGlobalScope(leadId), LOCK_FILE)
   if (!claimLockWithin(lockPath, 'teammate turns', lockWaitMs(), LOCK_POLL_MS)) {
     process.stderr.write('dashboard: teammate turns are locked by another writer; skipped\n')
-    return
+    return false
   }
 
   try {
@@ -275,6 +487,8 @@ const withLeadLock = (leadId: string, body: () => void): void => {
   } finally {
     releaseLockAt(lockPath)
   }
+
+  return true
 }
 
 const isTurns = (value: unknown): value is Record<string, TeammateTurn> =>
@@ -290,6 +504,18 @@ const isTurns = (value: unknown): value is Record<string, TeammateTurn> =>
 
 const isStopTasks = (value: unknown): value is StopTasks =>
   isObject(value) && typeof value.at === 'string' && Array.isArray(value.tasks)
+
+const isFinished = (value: unknown): value is FinishedOutcome =>
+  isObject(value) &&
+  typeof value.at === 'string' &&
+  typeof value.recorded === 'boolean' &&
+  typeof value.boardAt === 'string' &&
+  (value.message === undefined || typeof value.message === 'string')
+
+const isFailed = (value: unknown): value is FailedMarker =>
+  isObject(value) &&
+  typeof value.at === 'string' &&
+  (value.message === undefined || typeof value.message === 'string')
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)

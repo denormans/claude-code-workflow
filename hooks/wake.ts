@@ -1,4 +1,4 @@
-import type { Register } from 'claude-code'
+import type { AgentInfo, Register } from 'claude-code'
 
 // The session's own waker (FLOW-400). While the session is idle it asks `mailbox check` whether
 // anything should wake it, and starts a turn carrying whatever is new. It only schedules: what is
@@ -23,17 +23,28 @@ const BEAT_TIMEOUT_MS = 30_000
 // most 500 tries of 20ms (10s, in withRecordLock) before running unlocked, then reads and writes
 // the turn marks locally.
 const CLEAR_TIMEOUT_MS = 30_000
-// `dashboard session wait --clear` claims the teammate-turns lock once, waiting up to 15s while a
-// holder makes one 5s board call per leaf, 15s for three leaves. Its locked step makes one 5s
-// clear call per leaf, another 15s, and nothing runs after it. 15 + 15 = 30s, and 15s of slack
-// keeps contention in the skip path rather than a kill.
-const WAIT_CLEAR_TIMEOUT_MS = 45_000
+// `dashboard session wait --clear` claims the teammate-turns lock once, waiting up to 55s (LOCK_WAIT_MS
+// in teammate-turns.ts) while a holder makes up to three 5s board calls per leaf, 45s for three
+// leaves, and one `ps` start-time read (PS_TIMEOUT_MS, 10s). Its locked step makes one 5s clear call
+// per leaf, 15s, and nothing runs after it. 55 + 15 = 70s, and 15s of slack keeps contention in the
+// skip path rather than a kill.
+const WAIT_CLEAR_TIMEOUT_MS = 85_000
 // `dashboard session turn-start` claims the teammate-turns lock twice, for the lead's stop tasks and
-// for a teammate's busy entry. Each claim waits up to 15s while a holder makes one 5s board call per
-// leaf, 15s for three leaves; a claim then runs its own locked step, which is as long again, and the
-// run ends with one 5s `session turn --clear` per leaf. 2 x (15 + 15) + 15 = 75s, and 15s of slack
-// keeps contention in the skip path rather than a kill.
-const TURN_START_TIMEOUT_MS = 90_000
+// for a teammate's busy entry. Each claim waits up to 55s while a holder makes up to three 5s board
+// calls per leaf, 45s for three leaves, and one `ps` start-time read (PS_TIMEOUT_MS, 10s); a claim
+// then runs its own locked step, which is as long again, and the run ends with one 5s
+// `session turn --clear` per leaf. 2 x (55 + 55) + 15 = 235s, and 15s of slack keeps contention in
+// the skip path rather than a kill.
+const TURN_START_TIMEOUT_MS = 250_000
+// `dashboard session teammates-sync` makes three bounded waits and then has 20s of slack, which keeps
+// contention in the skip path rather than a kill. Before the lock, resolving the Claude process
+// reads the process table and the process start time, two `ps` reads (PS_TIMEOUT_MS, 10s each):
+// 20s. The lock wait, up to 55s (LOCK_WAIT_MS in teammate-turns.ts) while a holder makes up to
+// three 5s board calls per leaf, 45s for three leaves, and one `ps` start-time read, 10s. The
+// locked step, which re-records the lead as long again: 55s. Its own file reads and the one atomic
+// write are plain file I/O. 20 + 55 + 55 + 20 = 150s.
+const TEAMMATES_SYNC_TIMEOUT_MS = 150_000
+const IN_PROCESS_KIND = 'in_process_teammate'
 // `mailbox check` exits 0 on a complete read and 3 on a partial one: there is no board binary, a board
 // read failed or its output was unparseable, or the registry was unreadable, so the answers listed
 // may be a subset of what is released.
@@ -53,16 +64,34 @@ export const register: Register = (on) => {
   let hasActivitySinceBeat = false
   let lastBeatAt = Number.NEGATIVE_INFINITY
   let isInteractive = false
+  // The in-process team as last reported, so a tick sends only a change, and the teammates the lead
+  // asked to shut down, by agent id. The seq follows the clock, so it still increases after a reload resets it.
+  const team: TeamState = {
+    lastSent: undefined,
+    lastSentSession: undefined,
+    ended: new Map(),
+    startedAt: new Map(),
+    endedAt: new Map(),
+    turnGen: 0,
+    failures: new Map(),
+    pending: new Set(),
+    savedSeq: 0,
+    seq: 0,
+    shutdownRequested: new Set(),
+    shutdownWithdrawn: new Map(),
+    markGen: 0,
+  }
 
   // A main-loop turn starting means the session is no longer waiting on background work (FLOW-457):
   // clear what its last Stop recorded. The clear carries the instant the turn started, so it only
   // clears a wait recorded before then, never one this turn's own Stop wrote. Not awaited, so a slow
-  // board never delays the turn, and a failure is dropped — the next turn start clears again.
+  // board never delays the turn, and a failure is dropped — the next turn start clears again. Only
+  // the main loop's turn makes the session busy; an in-process teammate's turn is reported to the
+  // team snapshot instead (FLOW-483).
   on('turn.start', ($, e, next) => {
-    isTurnRunning = true
-    turnStarts += 1
-
     if (e.agentId === undefined) {
+      isTurnRunning = true
+      turnStarts += 1
       const turnStartedAt = new Date().toISOString()
 
       void $.session
@@ -131,22 +160,183 @@ export const register: Register = (on) => {
           )
         )
         .catch(() => undefined)
+    } else {
+      // An in-process teammate's turn: report it running. Not awaited, so the teammate's turn is never
+      // held up; the seq orders this against any sync still running, and a sync that finishes after
+      // a newer one was saved leaves the last record alone.
+      const agentId = e.agentId
+      team.ended.delete(agentId)
+      team.startedAt.set(agentId, ++team.turnGen)
+      const seq = nextSeq(team)
+      const observedGen = team.turnGen
+      void Promise.all([$.session.id(), $.agent.list()])
+        .then(async ([sessionId, agents]) => {
+          const sync = teamSync(team, sessionId, agents, seq, observedGen, (a) =>
+            a.id === agentId ? 'running' : undefined
+          )
+          if (sync === undefined) {
+            return
+          }
+
+          const run = await $.process.run(
+            [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
+            { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+          )
+          recordSent(team, sessionId, sync, run.exitCode)
+        })
+        .catch(() => undefined)
+        .finally(() => team.pending.delete(seq))
     }
 
     return next(e)
   })
 
-  on('tool.call', ($, e, next) => {
+  // Any agent's tool call is activity for the beat. The lead's Agent and SendMessage calls also
+  // report the team before they return: the addressed teammate's turn starts in the same second, and
+  // the lead's Stop can run a second or two later, so the Stop gate must already see it busy. The
+  // addressed teammate is marked running, unless the call is refused or errors, or the teammate ran a
+  // turn that both started and ended while the call ran; the next sync corrects the mark if no turn
+  // started. A teammate's own SendMessage rejecting a shutdown request withdraws the request's mark,
+  // and the team is reported without holding up its call.
+  on('tool.call', async ($, e, next) => {
     hasActivitySinceBeat = true
-    return next(e)
+    if (e.agentId !== undefined) {
+      if (e.tool !== 'SendMessage' || !isShutdownRejection(e)) {
+        return next(e)
+      }
+
+      const agentId = e.agentId
+      team.shutdownRequested.delete(agentId)
+      team.shutdownWithdrawn.set(agentId, ++team.markGen)
+      const rejected = await next(e)
+      const seq = nextSeq(team)
+      const observedGen = team.turnGen
+      void Promise.all([$.session.id(), $.agent.list()])
+        .then(async ([sessionId, agents]) => {
+          const sync = teamSync(team, sessionId, agents, seq, observedGen, () => undefined)
+          if (sync === undefined) {
+            return
+          }
+
+          const run = await $.process.run(
+            [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
+            { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+          )
+          recordSent(team, sessionId, sync, run.exitCode)
+        })
+        .catch(() => undefined)
+        .finally(() => team.pending.delete(seq))
+      return rejected
+    }
+
+    if (e.tool !== 'Agent' && e.tool !== 'SendMessage') {
+      return next(e)
+    }
+
+    // The shutdown request is recorded before the call runs: the call can remove the teammate, and
+    // the list read after it would no longer show whom the lead asked to shut down. It marks the agent
+    // the name addresses now, so a teammate spawned later under the same name starts unmarked. A list
+    // that cannot be read marks nothing, and the call goes ahead. A call that is refused or errors
+    // withdraws the marks it added, which also tells the CLI to unmark an agent a sync saved while
+    // the call was running.
+    const target = messageTarget(e.tool, e)
+    const startGen = team.turnGen
+    const marked: string[] = []
+    if (target !== undefined && shutdownTarget(e.tool, e)) {
+      try {
+        for (const a of await $.agent.list()) {
+          if (a.kind === IN_PROCESS_KIND && a.name === target) {
+            if (!team.shutdownRequested.has(a.id)) {
+              marked.push(a.id)
+            }
+
+            team.shutdownRequested.add(a.id)
+            team.shutdownWithdrawn.delete(a.id)
+          }
+        }
+      } catch {
+        // Nothing is marked; the departure is reported as unplanned.
+      }
+    }
+
+    const result = await next(e)
+    const refused = isRefusedOrErrored(result)
+    if (refused) {
+      for (const id of marked) {
+        team.shutdownRequested.delete(id)
+        team.shutdownWithdrawn.set(id, ++team.markGen)
+      }
+    }
+
+    if (target === undefined) {
+      return result
+    }
+
+    const seq = nextSeq(team)
+    const observedGen = team.turnGen
+    try {
+      const sessionId = await $.session.id()
+      const agents = await $.agent.list()
+      const sync = teamSync(team, sessionId, agents, seq, observedGen, (a) =>
+        !refused && a.name === target && !endedDuringCall(team, a.id, startGen)
+          ? 'running'
+          : undefined
+      )
+      if (sync !== undefined) {
+        const run = await $.process.run(
+          [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
+          { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+        )
+        recordSent(team, sessionId, sync, run.exitCode)
+      }
+    } catch {
+      // A failed sync never fails the lead's tool call; the next sync reports the team again.
+    } finally {
+      team.pending.delete(seq)
+    }
+
+    return result
   })
 
   // A subagent's turn ends carrying its agentId; only the main loop's end leaves the session idle.
-  on('turn.complete', ($, e, next) => {
+  // An in-process teammate's end is reported: idle, or failed when the turn ended in an error. The
+  // list still shows the teammate running inside this hook, so its status is set here.
+  on('turn.complete', async ($, e, next) => {
     hasActivitySinceBeat = true
     if (e.agentId === undefined) {
       isTurnRunning = false
+      return next(e)
     }
+
+    const agentId = e.agentId
+    const status = e.reason === 'error' ? 'failed' : 'idle'
+    const seq = nextSeq(team)
+    team.ended.set(agentId, status)
+    team.endedAt.set(agentId, ++team.turnGen)
+    const observedGen = team.turnGen
+    if (status === 'failed') {
+      team.failures.set(agentId, new Set([...(team.failures.get(agentId) ?? []), seq]))
+    }
+
+    try {
+      const sessionId = await $.session.id()
+      const agents = await $.agent.list()
+      const sync = teamSync(team, sessionId, agents, seq, observedGen, (a) =>
+        a.id === agentId ? status : undefined
+      )
+      if (sync !== undefined) {
+        const run = await $.process.run(
+          [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
+          { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+        )
+        recordSent(team, sessionId, sync, run.exitCode)
+      }
+    } catch {
+      // Dropped: the next tick reports the team again.
+    } finally {
+      team.pending.delete(seq)
+    }
+
     return next(e)
   })
 
@@ -161,13 +351,50 @@ export const register: Register = (on) => {
     let lastCheckAt = 0
 
     $.clock.every(TICK_MS, async () => {
-      // Read every tick, not once: after a `/clear` or a resume the process goes on under another
-      // session id.
-      const sessionId = await $.session.id()
+      const seq = nextSeq(team)
+      const observedGen = team.turnGen
+      let sessionId: string
+      try {
+        // Read every tick, not once: after a `/clear` or a resume the process goes on under another
+        // session id.
+        sessionId = await $.session.id()
+        // The team as the list shows it now, sent only when it differs from the last report: this
+        // corrects a missed event, such as a teammate stopped partway through a turn, and never
+        // reports activity of its own.
+        const agents = await $.agent.list().catch(() => undefined)
+        const sync =
+          agents === undefined
+            ? undefined
+            : teamSync(team, sessionId, agents, seq, observedGen, () => undefined)
+        if (sync !== undefined) {
+          const run = await $.process
+            .run(
+              [
+                `${$.plugin.root}/bin/dashboard`,
+                'session',
+                'teammates-sync',
+                '--session',
+                sessionId,
+              ],
+              {
+                stdin: sync.stdin,
+                timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS,
+              }
+            )
+            .catch(() => undefined)
+          if (run !== undefined) {
+            recordSent(team, sessionId, sync, run.exitCode)
+          }
+        }
+      } finally {
+        team.pending.delete(seq)
+      }
+
       // Released answers stay released until consumed, so without this every check would re-deliver
       // them. Kept per session in $.store, so a reload or restart does not re-deliver either.
       const deliveredKey = `delivered-board-items:${sessionId}`
       const now = await $.clock.now()
+
       if (hasActivitySinceBeat && now - lastBeatAt >= BEAT_INTERVAL_MS) {
         hasActivitySinceBeat = false
         lastBeatAt = now
@@ -240,6 +467,255 @@ export const register: Register = (on) => {
 
     return started
   })
+}
+
+type MemberStatus = 'running' | 'idle' | 'failed'
+
+interface TeamState {
+  // The team the CLI last saved, for `lastSentSession`; undefined until a sync was saved.
+  lastSent: string | undefined
+  lastSentSession: string | undefined
+  // How each teammate's last turn ended, until its next turn starts. It overrides the list, which can
+  // still show a finished teammate running.
+  ended: Map<string, 'idle' | 'failed'>
+  // One count of teammate turn starts and ends, and the count at each teammate's latest start and
+  // latest end, so a lead call can tell that a turn both started and ended while it ran.
+  turnGen: number
+  startedAt: Map<string, number>
+  endedAt: Map<string, number>
+  // The failed turns not yet saved, per teammate, each as the seq its turn.complete reserved. Only a
+  // saved sync that carried a token removes it, so a failure is reported once however the teammate's
+  // status moves afterwards.
+  failures: Map<string, Set<number>>
+  // Counts withdrawals, so a saved sync can tell the one it carried from one set after it read them.
+  markGen: number
+  // The reserved seqs whose sync has not finished, from the event that reserved each. While another
+  // sync's seq is pending, the team is never skipped as unchanged: that sync may still lose to a newer
+  // seq, and the CLI's seq check picks the winner.
+  pending: Set<number>
+  // The highest seq the CLI saved, so a sync that finishes late never replaces a newer key.
+  savedSeq: number
+  seq: number
+  shutdownRequested: Set<string>
+  // The agents whose request was withdrawn, with the generation of the latest withdrawal, until a
+  // saved sync that carried that generation has told the CLI to unmark them.
+  shutdownWithdrawn: Map<string, number>
+}
+
+interface TeamSyncPayload {
+  key: string
+  seq: number
+  stdin: string
+  // The shutdown requests the sync carried and the members it listed, as agent ids, for `recordSent`
+  // to forget a request once the CLI has saved the departure it explains.
+  shutdownIds: string[]
+  memberIds: string[]
+  // The withdrawals the sync carried, id to generation, for `recordSent` to act on only the entries
+  // that have not changed since, and the failure tokens it carried per agent.
+  withdrawn: [string, number][]
+  failures: [string, number[]][]
+}
+
+// Records `sync` as what was last sent once the CLI saved it (exit 0) and no newer sync was saved
+// first, and forgets each shutdown request that sync carried for a teammate it no longer listed.
+// Any other exit leaves the last record and the requests alone, so the same team is sent again.
+function recordSent(
+  team: TeamState,
+  sessionId: string,
+  sync: TeamSyncPayload,
+  exitCode: number
+): void {
+  if (exitCode !== 0 || sync.seq <= team.savedSeq) {
+    return
+  }
+
+  team.lastSent = sync.key
+  team.lastSentSession = sessionId
+  team.savedSeq = sync.seq
+  for (const [id, tokens] of sync.failures) {
+    const unsaved = team.failures.get(id)
+    for (const token of tokens) {
+      unsaved?.delete(token)
+    }
+
+    if (unsaved?.size === 0) {
+      team.failures.delete(id)
+    }
+  }
+
+  for (const [id, gen] of sync.withdrawn) {
+    if (team.shutdownWithdrawn.get(id) === gen) {
+      team.shutdownWithdrawn.delete(id)
+    }
+  }
+
+  for (const id of sync.shutdownIds) {
+    if (!sync.memberIds.includes(id)) {
+      team.shutdownRequested.delete(id)
+    }
+  }
+}
+
+// The sync, numbered `seq`, to send for the in-process teammates in `agents`. A member's status is
+// `override`'s when it gives one, else how its last turn ended (`team.ended`) until its next turn
+// starts, else running or not by the list. A member with unsaved failures carries them as
+// `failedSeqs`. The sync also carries the agent ids the lead asked to shut down. It is undefined
+// when that is what was last saved for `sessionId` and no other sync is pending. `agents` was read
+// after `seq` was reserved and `observedGen` (`team.turnGen`) was taken, so it cannot show what
+// happened later: the state of an agent it does not list is dropped only when that state is no newer
+// than that.
+function teamSync(
+  team: TeamState,
+  sessionId: string,
+  agents: readonly AgentInfo[],
+  seq: number,
+  observedGen: number,
+  override: (agent: AgentInfo) => MemberStatus | undefined
+): TeamSyncPayload | undefined {
+  const members = agents
+    .filter((a) => a.kind === IN_PROCESS_KIND)
+    .map((a) => {
+      const status = override(a) ?? team.ended.get(a.id) ?? listedStatus(a)
+      const failedSeqs = [...(team.failures.get(a.id) ?? [])].sort((x, y) => x - y)
+      return {
+        agentId: a.id,
+        ...(a.teammateId === undefined ? {} : { teammateId: a.teammateId }),
+        name: a.name ?? a.id,
+        role: a.type,
+        status,
+        ...(failedSeqs.length === 0 ? {} : { failedSeqs }),
+        ...(team.shutdownRequested.has(a.id) ? { shutdownRequested: true } : {}),
+      }
+    })
+    .sort((x, y) => x.agentId.localeCompare(y.agentId))
+  const listedIds = new Set(members.map((m) => m.agentId))
+  for (const id of [
+    ...team.ended.keys(),
+    ...team.startedAt.keys(),
+    ...team.endedAt.keys(),
+    ...team.failures.keys(),
+  ]) {
+    if (listedIds.has(id)) {
+      continue
+    }
+
+    if (
+      (team.startedAt.get(id) ?? -1) <= observedGen &&
+      (team.endedAt.get(id) ?? -1) <= observedGen
+    ) {
+      team.ended.delete(id)
+      team.startedAt.delete(id)
+      team.endedAt.delete(id)
+    }
+
+    const unsaved = team.failures.get(id)
+    for (const token of unsaved ?? []) {
+      if (token <= seq) {
+        unsaved?.delete(token)
+      }
+    }
+
+    if (unsaved?.size === 0) {
+      team.failures.delete(id)
+    }
+  }
+
+  const shutdownIds = [...team.shutdownRequested].sort()
+  const withdrawn = byId(team.shutdownWithdrawn)
+  const failures = members.flatMap((m): [string, number[]][] =>
+    m.failedSeqs === undefined ? [] : [[m.agentId, m.failedSeqs]]
+  )
+  const key = JSON.stringify({ members, shutdownIds, withdrawn })
+  if (key === team.lastSent && sessionId === team.lastSentSession && !hasOtherPending(team, seq)) {
+    return undefined
+  }
+
+  return {
+    key,
+    seq,
+    stdin: JSON.stringify({
+      seq,
+      members,
+      shutdownRequested: shutdownIds,
+      shutdownWithdrawn: withdrawn.map(([id]) => id),
+    }),
+    shutdownIds,
+    memberIds: members.map((m) => m.agentId),
+    withdrawn,
+    failures,
+  }
+}
+
+function byId(entries: ReadonlyMap<string, number>): [string, number][] {
+  return [...entries].sort(([a], [b]) => a.localeCompare(b))
+}
+
+// Reserves the next seq and marks it pending until its sync finishes. A sync takes its seq when its
+// event fires, before the list read, so seq order is event order however long each list read takes.
+function nextSeq(team: TeamState): number {
+  team.seq = Math.max(team.seq + 1, Date.now())
+  team.pending.add(team.seq)
+  return team.seq
+}
+
+function hasOtherPending(team: TeamState, seq: number): boolean {
+  return [...team.pending].some((other) => other !== seq)
+}
+
+// Whether the teammate ran a turn that started after `startGen` and has ended since. A turn that
+// was already running when the call began is not one: the turn the call starts is still to come.
+function endedDuringCall(team: TeamState, agentId: string, startGen: number): boolean {
+  const started = team.startedAt.get(agentId) ?? -1
+  return started > startGen && (team.endedAt.get(agentId) ?? -1) > started
+}
+
+// A listed teammate's status when no event overrides it: running or not, as the list shows.
+function listedStatus(agent: AgentInfo): MemberStatus {
+  return agent.status === 'running' ? 'running' : 'idle'
+}
+
+// The teammate a lead's Agent or SendMessage call addresses: the spawned name, or the recipient.
+// `call` is the tool.call event, which carries the tool's arguments as its own fields.
+function messageTarget(tool: string, call: object): string | undefined {
+  const value = (call as Record<string, unknown>)[tool === 'Agent' ? 'name' : 'to']
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+// The structured protocol message a SendMessage call carries, as an object or as JSON text.
+function protocolMessage(call: object): Record<string, unknown> | undefined {
+  let message = (call as Record<string, unknown>).message
+  if (typeof message === 'string') {
+    try {
+      message = JSON.parse(message)
+    } catch {
+      return undefined
+    }
+  }
+
+  return typeof message === 'object' && message !== null
+    ? (message as Record<string, unknown>)
+    : undefined
+}
+
+// Whether a SendMessage call carries a shutdown request.
+function shutdownTarget(tool: string, call: object): boolean {
+  return tool === 'SendMessage' && protocolMessage(call)?.type === 'shutdown_request'
+}
+
+// Whether a teammate's SendMessage call rejects a shutdown request.
+function isShutdownRejection(call: object): boolean {
+  const message = protocolMessage(call)
+  return message?.type === 'shutdown_response' && message.approve === false
+}
+
+// Whether a tool call's result is a refusal or an error, so the call did not do what it asked.
+function isRefusedOrErrored(result: unknown): boolean {
+  if (typeof result !== 'object' || result === null) {
+    return false
+  }
+
+  const fields = result as Record<string, unknown>
+  return typeof fields.deny === 'string' || fields.isError === true
 }
 
 const releasedItemId = (entry: string): string | undefined => RELEASED_ITEM.exec(entry)?.[1]

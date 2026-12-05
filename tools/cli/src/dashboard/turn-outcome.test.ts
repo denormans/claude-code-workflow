@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url'
 
 import { runTurnEnd, runTurnStart, turnMessage } from './turn-outcome.ts'
 import { loadRegistry, upsertRegistryNode } from './registry.ts'
+import { teammateTurnEnded, teammateTurnStarted } from './teammate-turns.ts'
 import { sessionGlobalScope, storePath } from '../workflow-store/store.ts'
 import { getRequestedExitCode, setRequestedExitCode } from '../runtime-exit-code.ts'
 
@@ -25,7 +26,13 @@ let tmpDir: string
 let homeDir: string
 let rawId: string
 const saved: Record<string, string | undefined> = {}
-const ENV_KEYS = ['AI_WORKFLOW_APP_BIN', 'CLAUDE_CODE_SESSION_ID', 'HOME', 'PATH'] as const
+const ENV_KEYS = [
+  'AI_WORKFLOW_APP_BIN',
+  'CLAUDE_CODE_SESSION_ID',
+  'DASHBOARD_TEAMMATE_TURNS_LOCK_WAIT_MS',
+  'HOME',
+  'PATH',
+] as const
 
 beforeEach(() => {
   for (const k of ENV_KEYS) {
@@ -80,6 +87,106 @@ test('turn-end finished records the outcome and message once per own leaf', () =
     'session turn --id leaf-1 --outcome finished --message=Plan written.',
     'session turn --id leaf-2 --outcome finished --message=Plan written.',
   ])
+})
+
+test('a lead’s finished turn is withheld while its teammate is busy', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  startBusyTeammate()
+
+  runTurnEnd(undefined, 'finished', JSON.stringify({ last_assistant_message: 'done' }))
+
+  assert.deepEqual(readCalls(), [])
+  const held = JSON.parse(
+    readFileSync(storePath(sessionGlobalScope(rawId), 'finished-outcome.json'), 'utf8')
+  )
+  assert.equal(held.recorded, false)
+  assert.equal(held.message, 'done')
+})
+
+test('a lead’s failed turn is not cleared or replaced by a later teammate start and end', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+
+  runTurnEnd(undefined, 'finished', JSON.stringify({ last_assistant_message: 'done' }))
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+  startBusyTeammate()
+  endBusyTeammate()
+
+  assertTeammateStartedAndEnded()
+  assert.deepEqual(readCalls(), [
+    'session turn --id leaf-1 --outcome finished --message=done',
+    'session turn --id leaf-1 --outcome failed --message=server_error',
+  ])
+})
+
+test('a lead’s failed turn is not cleared or replaced when the process table cannot be read', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  runTurnEnd(undefined, 'finished', JSON.stringify({ last_assistant_message: 'done' }))
+  makeProcessTableUnreadable()
+
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+  startBusyTeammate()
+  endBusyTeammate()
+
+  assertTeammateStartedAndEnded()
+  assert.deepEqual(readCalls(), [
+    'session turn --id leaf-1 --outcome finished --message=done',
+    'session turn --id leaf-1 --outcome failed --message=server_error',
+  ])
+})
+
+test('a lead’s finished turn is withheld while its teammate is busy when the process table cannot be read', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  startBusyTeammate()
+  makeProcessTableUnreadable()
+
+  runTurnEnd(undefined, 'finished', JSON.stringify({ last_assistant_message: 'done' }))
+
+  assert.equal(readTeammateTurns()['mate-1']?.endedAt, undefined)
+  assert.deepEqual(readCalls(), [])
+  const held = JSON.parse(
+    readFileSync(storePath(sessionGlobalScope(rawId), 'finished-outcome.json'), 'utf8')
+  )
+  assert.equal(held.recorded, false)
+  assert.equal(held.message, 'done')
+})
+
+test('a lead’s failed turn is still recorded and marked when the lock is held', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  process.env.DASHBOARD_TEAMMATE_TURNS_LOCK_WAIT_MS = '200'
+  runTurnEnd(undefined, 'finished', JSON.stringify({ last_assistant_message: 'done' }))
+  const failedFile = storePath(sessionGlobalScope(rawId), 'failed-outcome.json')
+  assert.equal(existsSync(failedFile), false)
+  const now = new Date().toISOString()
+  writeFileSync(
+    storePath(sessionGlobalScope(rawId), 'teammate-turns.lock'),
+    JSON.stringify({ pid: process.pid, startedAt: now, heartbeatAt: now }),
+    { mode: 0o600 }
+  )
+
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+
+  assert.deepEqual(readCalls(), [
+    'session turn --id leaf-1 --outcome finished --message=done',
+    'session turn --id leaf-1 --outcome failed --message=server_error',
+  ])
+  assert.equal(JSON.parse(readFileSync(failedFile, 'utf8')).message, 'server_error')
+})
+
+test('a lead’s failed turn is recorded while its teammate is busy', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  startBusyTeammate()
+
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+
+  assert.ok(
+    readCalls().includes('session turn --id leaf-1 --outcome failed --message=server_error')
+  )
 })
 
 test('turn-end from an in-process subagent records nothing', () => {
@@ -273,6 +380,33 @@ const writeLonePsStub = (dir: string): string => {
   chmodSync(path, 0o755)
   return binDir
 }
+
+const BUSY_START = '2026-11-24T10:00:00.000Z'
+
+const readTeammateTurns = (): Record<string, { startedAt: string; endedAt?: string }> =>
+  JSON.parse(readFileSync(storePath(sessionGlobalScope(rawId), 'teammate-turns.json'), 'utf8'))
+
+// A start that ran leaves `BUSY_START` on the entry; an end with no start synthesises an entry whose
+// `startedAt` equals its `endedAt`.
+const assertTeammateStartedAndEnded = (): void => {
+  const entry = readTeammateTurns()['mate-1']
+  assert.equal(entry?.startedAt, BUSY_START)
+  assert.equal(typeof entry?.endedAt, 'string')
+}
+
+const makeProcessTableUnreadable = (): void =>
+  writeFileSync(join(tmpDir, 'bin', 'ps'), '#!/usr/bin/env bash\nexit 1\n')
+
+const endBusyTeammate = (): void =>
+  teammateTurnEnded(rawId, 'mate-1', { leadSessionId: rawId, label: 'impl', pid: process.pid })
+
+const startBusyTeammate = (): void =>
+  teammateTurnStarted(
+    rawId,
+    'mate-1',
+    { leadSessionId: rawId, label: 'impl', pid: process.pid },
+    BUSY_START
+  )
 
 const registerLeaves = (ids: string[]): void => {
   ids.forEach((id, index) => {

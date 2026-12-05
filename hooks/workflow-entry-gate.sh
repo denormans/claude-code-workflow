@@ -57,12 +57,49 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# An in-process teammate shares its lead's session id, so it is checked against its own marker. An
+# agent that can't be identified is checked the same way, and so is every agent when the helper
+# can't be loaded. An ordinary sub-agent works under the session's marker.
+ACTOR_KIND="unknown"
+ACTOR_ID=$(echo "$INPUT" | jq -r '.agent_id // empty' 2>/dev/null) || ACTOR_ID=""
+if [[ -z "$ACTOR_ID" ]]; then
+  ACTOR_KIND="main"
+elif [[ ! "$ACTOR_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  ACTOR_ID=""
+elif [[ -r "${SCRIPT_DIR}/lib/actor.sh" ]] && source "${SCRIPT_DIR}/lib/actor.sh"; then
+  identify_actor "$INPUT"
+fi
+
+CHECK_ARGS=(check --session "$SESSION_ID")
+CHECKED_AGAINST_OWN_MARKER=false
+if [[ "$ACTOR_KIND" == "in-process-teammate" || "$ACTOR_KIND" == "unknown" ]]; then
+  if [[ -z "$ACTOR_ID" ]]; then
+    echo "WORKFLOW ENTRY REQUIRED: this agent's id is malformed, so it can't record a workflow entry. Report this to your team lead." >&2
+    exit 2
+  fi
+  CHECK_ARGS+=(--agent "$ACTOR_ID")
+  CHECKED_AGAINST_OWN_MARKER=true
+fi
+
 # Exit contract with the CLI: 0 = allow, 3 = no workflow (block). Any OTHER non-zero is an
 # infra failure (node missing, crash) — fail OPEN so a broken CLI can never brick all edits.
 set +e
-"${PLUGIN_ROOT}/bin/workflow-state" check --session "$SESSION_ID" >/dev/null 2>&1
+"${PLUGIN_ROOT}/bin/workflow-state" "${CHECK_ARGS[@]}" >/dev/null 2>&1
 CHECK_RC=$?
 set -e
+
+if [[ "$CHECK_RC" -eq 3 && "$CHECKED_AGAINST_OWN_MARKER" == "true" ]]; then
+  cat >&2 <<EOF
+WORKFLOW ENTRY REQUIRED
+
+You're about to edit: $FILE_PATH
+You share your team lead's session, and you have no workflow entry of your own.
+
+Record yours, with the ticket your team lead gave you:
+  workflow-state record-entry --phase implementation --key "<TICKET-ID>" --agent "$ACTOR_ID"
+EOF
+  exit 2
+fi
 
 if [[ "$CHECK_RC" -eq 3 ]]; then
   cat >&2 <<EOF

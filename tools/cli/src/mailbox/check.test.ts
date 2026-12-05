@@ -15,9 +15,11 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { runCheck, pollTargets } from './check.ts'
 import { saveState as saveDashboardState } from '../dashboard/state.ts'
+import { writeInProcessTeam } from '../dashboard/in-process-team.ts'
 import { upsertRegistryNode, registryFilePath } from '../dashboard/registry.ts'
 import { getRequestedExitCode } from '../runtime-exit-code.ts'
 import { renovateLockPath } from '../renovate-pr-monitor/lock.ts'
+import { loadWatchedFor } from '../pr-monitor/state.ts'
 
 // Helpers duplicated per file, the repo's convention (see stop-gate.test.ts's own boardRow).
 
@@ -413,6 +415,40 @@ test('check: reports a dead Renovate monitor once', () => {
   assert.equal(second, '', 'a given death is reported only once')
 })
 
+test('check prints each queued in-process report once', () => {
+  const rawId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerNode(rawId)
+  writeInProcessTeam(rawId, {
+    owner: { pid: process.pid, startedAt: 0 },
+    seq: 2,
+    members: [],
+    reports: [
+      {
+        id: '2:amate-0123456789abcdef:stopped',
+        agentId: 'amate-0123456789abcdef',
+        name: 'mate',
+        role: 'workflow:implementer',
+        kind: 'stopped',
+        at: '2026-12-04T10:00:00.000Z',
+      },
+    ],
+  })
+
+  const first = check().stdout
+  const second = check().stdout
+
+  assert.equal(
+    first,
+    '[team] in-process-teammate-stopped mate — amate-0123456789abcdef (workflow:implementer) left ' +
+      'the team at 2026-12-04T10:00:00.000Z without a shutdown request: it was stopped from the ' +
+      'agent panel or by TaskStop, or it ended on its own. Nothing more can arrive from it. If you ' +
+      'have already replaced it, start nothing new. Otherwise, if its work is unfinished, respawn ' +
+      "it, then run `mailbox teammates` and confirm the replacement's inProcess row shows running " +
+      'or idle. If the row is missing or unsynced, post a board blocker naming the teammate.\n'
+  )
+  assert.equal(second, '')
+})
+
 test('check: reports a dead monitor and a released answer in the same run', () => {
   registerNode(process.env.CLAUDE_CODE_SESSION_ID!)
   const heartbeatAt = new Date(Date.now() - 15 * 60_000).toISOString()
@@ -702,7 +738,10 @@ test('bin/mailbox check: exits inside its budget, process start to exit, with a 
     undefined,
     1
   )
-  const budgetMs = 25_000
+  // Less the 10s reserve and the 12s a poll needs, this leaves 18s before the poll is skipped. The
+  // poll's deadline is 30s after the check starts, so it ends the hung gh call before the call's own
+  // 30s timeout can.
+  const budgetMs = 40_000
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
@@ -731,8 +770,15 @@ test('bin/mailbox check: exits inside its budget, process start to exit, with a 
         '    → act on it, then consume it: `dashboard item consume --item item-1`\n' +
         `${deadMonitorLine(999_999_999, heartbeatAt)}\n`
     )
+    assert.match(
+      loadWatchedFor('sess-bin')[0]?.lastFailure ?? '',
+      /^fetchPrView: spawnSync gh ETIMEDOUT; .*the poll deadline passed before the gh call could start/
+    )
     assert.ok(elapsedMs < budgetMs, `the check ran ${elapsedMs}ms, past its ${budgetMs}ms budget`)
-    assert.ok(elapsedMs > 12_000, `the check ran ${elapsedMs}ms: it never waited on the hung gh`)
+    assert.ok(
+      elapsedMs > 12_000,
+      `the check ran ${elapsedMs}ms: a poll that starts has at least 12s`
+    )
   } finally {
     try {
       process.kill(-(child.pid as number), 'SIGKILL')

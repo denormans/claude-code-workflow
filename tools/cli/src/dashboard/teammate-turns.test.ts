@@ -5,6 +5,7 @@ import {
   closeSync,
   constants,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -22,6 +23,8 @@ import {
   busyTeammateLabels,
   forgetLeadStopTasks,
   leadStopped,
+  leadTurnFailed,
+  leadTurnFinished,
   teammateTurnEnded,
   teammateTurnStarted,
 } from './teammate-turns.ts'
@@ -35,7 +38,6 @@ let leadId: string
 const saved: Record<string, string | undefined> = {}
 const ENV_KEYS = ['AI_WORKFLOW_APP_BIN', 'HOME'] as const
 const SHELL = { type: 'shell', label: 'pnpm test' }
-const TEAMMATE = { type: 'teammate', label: 'impl' }
 const STARTED = '2026-11-24T10:00:00.000Z'
 const LATER_THAN_ANY_END = '2999-01-01T00:00:00.000Z'
 
@@ -70,7 +72,7 @@ afterEach(() => {
   rmSync(homeDir, { recursive: true, force: true })
 })
 
-test('a lead at rest is re-recorded with its stop tasks plus the busy teammate, then without it', () => {
+test('a lead at rest has its wait cleared while a teammate is busy and recorded again when it ends', () => {
   leadStopped(leadId, [SHELL])
 
   teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
@@ -78,7 +80,7 @@ test('a lead at rest is re-recorded with its stop tasks plus the busy teammate, 
 
   assert.deepEqual(readCalls(), [
     `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL])}`,
-    `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL, TEAMMATE])}`,
+    'session wait --id lead-leaf --clear',
     `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL])}`,
   ])
 })
@@ -91,7 +93,7 @@ test('a lead at rest with no stop tasks is cleared when the last busy teammate e
 
   assert.deepEqual(readCalls(), [
     'session wait --id lead-leaf --clear',
-    `session wait --id lead-leaf --tasks ${JSON.stringify([TEAMMATE])}`,
+    'session wait --id lead-leaf --clear',
     'session wait --id lead-leaf --clear',
   ])
 })
@@ -124,13 +126,10 @@ test('a start processed after its own turn’s end leaves the teammate unlisted;
 
   teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), LATER_THAN_ANY_END)
 
-  assert.deepEqual(
-    readCalls().at(-1),
-    `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL, TEAMMATE])}`
-  )
+  assert.deepEqual(readCalls().at(-1), 'session wait --id lead-leaf --clear')
 })
 
-test('a teammate turn start released while the lead’s Stop is recording leaves the teammate on the lead’s final record', async () => {
+test('a teammate turn start released while the lead’s Stop is recording leaves the lead’s final record cleared', async () => {
   const releaseBoard = join(tmpDir, 'release-board')
   assert.equal(spawnSync('mkfifo', [releaseBoard], { timeout: 5_000 }).status, 0)
   const stub = join(tmpDir, 'blocking-app')
@@ -208,7 +207,7 @@ test('a teammate turn start released while the lead’s Stop is recording leaves
 
   assert.deepEqual(readFileSync(log, 'utf-8').split('\n').filter(Boolean), [
     `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL])}`,
-    `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL, TEAMMATE])}`,
+    'session wait --id lead-leaf --clear',
   ])
 })
 
@@ -227,10 +226,7 @@ test('an entry whose process has exited is not counted and is dropped on the nex
   teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
 
   assert.deepEqual(Object.keys(readBusyFile()), ['mate-1'])
-  assert.deepEqual(
-    readCalls().at(-1),
-    `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL, TEAMMATE])}`
-  )
+  assert.deepEqual(readCalls().at(-1), 'session wait --id lead-leaf --clear')
 })
 
 test('forgetLeadStopTasks deletes stop tasks older than the turn start and keeps newer ones', () => {
@@ -253,7 +249,7 @@ test('a turn start that removes the stop tasks clears the lead’s wait outright
 
   assert.deepEqual(readCalls(), [
     `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL])}`,
-    `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL, TEAMMATE])}`,
+    'session wait --id lead-leaf --clear',
     'session wait --id lead-leaf --clear',
   ])
 })
@@ -285,18 +281,221 @@ test('unparseable busy or stop files read as empty: the lead’s Stop still reco
   assert.deepEqual(Object.keys(readBusyFile()), ['mate-1'])
 })
 
-test('leadStopped records the payload tasks plus each live busy teammate', () => {
+test('leadStopped clears the wait while a live teammate is busy', () => {
   teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
 
   leadStopped(leadId, [SHELL])
 
+  assert.deepEqual(readCalls(), ['session wait --id lead-leaf --clear'])
+})
+
+const FINISHED_CALL = 'session turn --id lead-leaf --outcome finished --message=done'
+const SHELL_WAIT = `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL])}`
+
+test('a finished turn with no busy teammate records the outcome and its message', () => {
+  leadTurnFinished(leadId, 'done')
+
+  assert.deepEqual(readCalls(), [FINISHED_CALL])
+})
+
+test('a finished turn while a teammate is busy records nothing, and the teammate’s end records the wait and the outcome', () => {
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  leadTurnFinished(leadId, 'done')
+  leadStopped(leadId, [SHELL])
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+
+  assert.deepEqual(readCalls(), ['session wait --id lead-leaf --clear', SHELL_WAIT, FINISHED_CALL])
+})
+
+test('a teammate that starts after the lead finished clears the wait and the outcome, and its end restores both', () => {
+  leadTurnFinished(leadId, 'done')
+  const { boardAt } = readFinishedFile()
+  leadStopped(leadId, [SHELL])
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+
   assert.deepEqual(readCalls(), [
-    `session wait --id lead-leaf --tasks ${JSON.stringify([SHELL, TEAMMATE])}`,
+    FINISHED_CALL,
+    SHELL_WAIT,
+    'session wait --id lead-leaf --clear',
+    clearCall(boardAt),
+    SHELL_WAIT,
+    FINISHED_CALL,
   ])
 })
 
+test('a teammate start after a turn that recorded no finished outcome clears no outcome', () => {
+  leadStopped(leadId, [SHELL])
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+
+  assert.deepEqual(readCalls(), [SHELL_WAIT, 'session wait --id lead-leaf --clear', SHELL_WAIT])
+})
+
+test('a second busy teammate keeps the outcome withheld until the last one ends', () => {
+  const mate2: TeammateIdentity = { ...aliveIdentity(), label: 'impl-2' }
+  leadTurnFinished(leadId, 'done')
+  const { boardAt } = readFinishedFile()
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  teammateTurnStarted(leadId, 'mate-2', mate2, STARTED)
+
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+  assert.deepEqual(readCalls(), [FINISHED_CALL, clearCall(boardAt)])
+
+  teammateTurnEnded(leadId, 'mate-2', mate2)
+  assert.deepEqual(readCalls().slice(2), [FINISHED_CALL])
+})
+
+test('a turn start forgets an older finished outcome, so a later teammate start clears nothing', () => {
+  leadTurnFinished(leadId, 'done')
+  forgetLeadStopTasks(leadId, LATER_THAN_ANY_END)
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+
+  assert.deepEqual(readCalls(), [FINISHED_CALL])
+  assert.equal(existsSync(storePath(sessionGlobalScope(leadId), 'finished-outcome.json')), false)
+  assert.deepEqual(Object.keys(readBusyFile()), ['mate-1'])
+})
+
+test('an unparseable finished-outcome file reads as absent and clears no outcome', () => {
+  leadStopped(leadId, [])
+  writeFileSync(storePath(sessionGlobalScope(leadId), 'finished-outcome.json'), '{')
+
+  leadStopped(leadId, [SHELL])
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+
+  assert.deepEqual(readCalls(), [
+    'session wait --id lead-leaf --clear',
+    SHELL_WAIT,
+    'session wait --id lead-leaf --clear',
+  ])
+})
+
+test('a turn start forgets an older failed marker and a later finished turn removes it', () => {
+  const scope = sessionGlobalScope(leadId)
+  const failedFile = storePath(scope, 'failed-outcome.json')
+
+  leadTurnFailed(leadId, 'boom', () => {})
+  assert.equal(JSON.parse(readFileSync(failedFile, 'utf8')).message, 'boom')
+  forgetLeadStopTasks(leadId, LATER_THAN_ANY_END)
+  assert.equal(existsSync(failedFile), false)
+
+  leadTurnFailed(leadId, 'boom', () => {})
+  leadTurnFinished(leadId, 'done')
+  assert.equal(existsSync(failedFile), false)
+  assert.deepEqual(readCalls(), [FINISHED_CALL])
+})
+
+const FAILED_CALL = 'session turn --id lead-leaf --outcome failed --message=boom'
+
+test('a failed turn end that cannot claim the lock still ends as the last write when a held restore finishes after it', async () => {
+  leadTurnFinished(leadId, 'done')
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+
+  const log = await failedTurnEndWhileHolderBlocked(
+    `import { teammateTurnEnded } from '${teammateTurnsModule}'
+     teammateTurnEnded(process.argv[1], 'mate-1',
+       { leadSessionId: process.argv[1], label: 'impl', pid: Number(process.argv[2]) })`
+  )
+
+  assert.deepEqual(log, [FAILED_CALL, FINISHED_CALL, FAILED_CALL])
+})
+
+test('a failed turn end that cannot claim the lock still ends as the last write when a held clear finishes after it', async () => {
+  leadTurnFinished(leadId, 'done')
+  const { boardAt } = readFinishedFile()
+
+  const log = await failedTurnEndWhileHolderBlocked(
+    `import { teammateTurnStarted } from '${teammateTurnsModule}'
+     teammateTurnStarted(process.argv[1], 'mate-1',
+       { leadSessionId: process.argv[1], label: 'impl', pid: Number(process.argv[2]) }, '${STARTED}')`
+  )
+
+  assert.deepEqual(log, [FAILED_CALL, clearCall(boardAt), FAILED_CALL])
+})
+
+const teammateTurnsModule = new URL('./teammate-turns.ts', import.meta.url).href
+const turnOutcomeModule = new URL('./turn-outcome.ts', import.meta.url).href
+
+// Runs a teammate turn change (`holderCode`, given the lead id and this process's pid) as its own
+// process, blocked inside its first board call with the lead lock held, and then the lead's failed
+// turn end as another process with a lock wait too short to claim the lock. Releases the holder once
+// the failed outcome has reached the board, and returns the board calls in the order they landed.
+const failedTurnEndWhileHolderBlocked = async (holderCode: string): Promise<string[]> => {
+  const releaseBoard = join(tmpDir, 'release-board')
+  assert.equal(spawnSync('mkfifo', [releaseBoard], { timeout: 5_000 }).status, 0)
+  const stub = join(tmpDir, 'blocking-app')
+  const log = join(tmpDir, 'blocking-calls.log')
+  writeFileSync(
+    stub,
+    [
+      '#!/usr/bin/env bash',
+      `exec 3<> ${JSON.stringify(releaseBoard)}`,
+      `if mkdir ${JSON.stringify(join(tmpDir, 'first-call'))} 2>/dev/null; then`,
+      `  : > ${JSON.stringify(join(tmpDir, 'holder-in-board'))}`,
+      '  read -r _ <&3',
+      `  echo "$*" >> ${JSON.stringify(log)}`,
+      'else',
+      `  echo "$*" >> ${JSON.stringify(log)}`,
+      `  : > ${JSON.stringify(join(tmpDir, 'second-board-call'))}`,
+      'fi',
+      'exit 0',
+      '',
+    ].join('\n')
+  )
+  chmodSync(stub, 0o755)
+  const psDir = join(tmpDir, 'ps-bin')
+  mkdirSync(psDir)
+  writeFileSync(join(psDir, 'ps'), '#!/usr/bin/env bash\necho "1 0 launchd"\n')
+  chmodSync(join(psDir, 'ps'), 0o755)
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    AI_WORKFLOW_APP_BIN: stub,
+    CLAUDE_CODE_SESSION_ID: leadId,
+    DASHBOARD_INVOKE_TIMEOUT_MS: '60000',
+    DASHBOARD_TEAMMATE_TURNS_LOCK_WAIT_MS: '300',
+    PATH: `${psDir}:${process.env.PATH ?? ''}`,
+  }
+  const run = (code: string, ...args: string[]) =>
+    runChild(['--experimental-transform-types', '--input-type=module', '-e', code, ...args], env)
+
+  const holder = run(holderCode, leadId, String(process.pid))
+  await expectFileFrom(
+    join(tmpDir, 'holder-in-board'),
+    CHILD_START_DEADLINE_MS,
+    'board call from the lock holder',
+    holder
+  )
+
+  const lead = run(
+    `import { runTurnEnd } from '${turnOutcomeModule}'
+     runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'boom' }))`
+  )
+  // The lead exits once its call is made, so its exit is no sign of failure; only the file is.
+  assert.ok(
+    await fileAppearsWithin(join(tmpDir, 'second-board-call'), TEAMMATE_READY_DEADLINE_MS),
+    `no failed outcome from the lead within ${TEAMMATE_READY_DEADLINE_MS}ms; lead output: ${lead.output()}`
+  )
+
+  const release = openSync(releaseBoard, constants.O_WRONLY | constants.O_NONBLOCK)
+  writeSync(release, 'go\n')
+  closeSync(release)
+  await Promise.all([
+    exitsCleanlyWithin(lead, CHILD_EXIT_DEADLINE_MS),
+    exitsCleanlyWithin(holder, CHILD_EXIT_DEADLINE_MS),
+  ])
+
+  return readFileSync(log, 'utf-8').split('\n').filter(Boolean)
+}
+
+const clearCall = (boardAt: string): string =>
+  `session turn --id lead-leaf --clear --recorded-before ${boardAt}`
+
+const readFinishedFile = (): { boardAt: string } =>
+  JSON.parse(readFileSync(storePath(sessionGlobalScope(leadId), 'finished-outcome.json'), 'utf8'))
+
 // Deadlines for the cross-process race. The lead stays inside its board call, holding the lock,
-// from CHILD_START until the release, and a teammate waiting on that lock gives up after 15s
+// from CHILD_START until the release, and a teammate waiting on that lock gives up after 55s
 // (LOCK_WAIT_MS), so TEAMMATE_READY + SETTLE stay well below it. Node start-up under a ~15-way
 // concurrent suite takes a few seconds; the settle deadline only has to cover one process spawn.
 const CHILD_START_DEADLINE_MS = 20_000

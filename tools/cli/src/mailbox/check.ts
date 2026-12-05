@@ -1,6 +1,8 @@
+import { resolveClaudeProcess, type ClaudeProcess } from '../dashboard/lead.ts'
 import { resolveSessionId, tryResolveRawSessionId } from '../dashboard/session-id.ts'
 import { loadState } from '../dashboard/state.ts'
 import { loadRegistry, RegistryUnreadableError } from '../dashboard/registry.ts'
+import { formatInProcessReport, takeInProcessReports } from '../dashboard/in-process-team.ts'
 import { invokeDashboardBin, resolveDashboardBin } from '../dashboard/invoke.ts'
 import { formatReleasedEntry, parseReleasedItems } from '../dashboard/released.ts'
 import { pollWatched } from '../pr-monitor/poll.ts'
@@ -12,6 +14,7 @@ import {
 import {
   formatTeammateDeath,
   formatTeammateNeverStarted,
+  isOwnSession,
   recordTeammateDeathsReported,
   recordTeammatesNeverStartedReported,
   scanTeammateDeaths,
@@ -37,7 +40,8 @@ import {
 // command that consumes it, and a comment's also names the one that replies to it on the board.
 // The PRs this session watches are polled within the check's time budget, least recently polled
 // first (FLOW-402); a change is printed once, by that PR's own saved baseline.
-// Deaths are printed once each, by their own ledgers.
+// Deaths are printed once each, by their own ledgers, and an in-process teammate's failure or
+// unplanned departure once, from its queue.
 // A released item's continuation lines are indented two spaces, so an answer's own text can never
 // open a line with a `[source]` tag and be mistaken for a separate entry.
 // Exit codes: 0 is a complete read; 3 is a partial one — there is no board binary, a board read
@@ -66,6 +70,8 @@ export const runCheck = (session?: string): void => {
     return
   }
 
+  const isCallersSession = isOwnSession(session)
+
   // `--session` is the authority: the mod passes it without the env var a call from the session's
   // own Bash has, and a `claude` launched from another session's shell inherits that session's id.
   // Every downstream read (node resolution, the registry, the state partition) keys on the env var.
@@ -82,8 +88,10 @@ export const runCheck = (session?: string): void => {
     console.log(answers.entries.join('\n'))
   }
   monitorDeaths(rawId)
-  teammateDeaths(rawId)
-  teammatesNeverStarted(rawId)
+  const claudeProcess = isCallersSession ? resolveClaudeProcess() : undefined
+  teammateDeaths(rawId, claudeProcess)
+  teammatesNeverStarted(rawId, claudeProcess)
+  inProcessReports(rawId)
   failedTurn(rawId)
   pollPrs()
   if (answers.isPartial) {
@@ -237,8 +245,8 @@ const hasBoardNodes = (nodeIds: string[], anchor: string): boolean =>
 
 // Teammate liveness (FLOW-358): a dead teammate leaves the lead waiting on a report or shutdown ack
 // that can never arrive. Printed before recorded, for the same reason as monitorDeaths.
-const teammateDeaths = (rawId: string): void => {
-  const deaths = scanTeammateDeaths(rawId)
+const teammateDeaths = (rawId: string, claudeProcess?: ClaudeProcess | null): void => {
+  const deaths = scanTeammateDeaths(rawId, undefined, undefined, claudeProcess)
   if (deaths.unreported.length === 0) {
     return
   }
@@ -249,12 +257,21 @@ const teammateDeaths = (rawId: string): void => {
 
 // A teammate with a process and no recorded turn (FLOW-468) can leave the lead waiting as a dead
 // one does. Printed before recorded, as above.
-const teammatesNeverStarted = (rawId: string): void => {
-  const stalled = scanTeammatesNeverStarted(rawId)
+const teammatesNeverStarted = (rawId: string, claudeProcess?: ClaudeProcess | null): void => {
+  const stalled = scanTeammatesNeverStarted(rawId, undefined, undefined, claudeProcess)
   if (stalled.unreported.length === 0) {
     return
   }
 
   console.log(stalled.unreported.map(formatTeammateNeverStarted).join('\n'))
   recordTeammatesNeverStartedReported(stalled.all, rawId)
+}
+
+// An in-process teammate that failed or left without a shutdown request (FLOW-483) can leave the
+// lead waiting as a dead pane teammate does. The wake mod's team sync queues the reports
+// (dashboard/teammates-sync.ts). Printed before removed, as above.
+const inProcessReports = (rawId: string): void => {
+  takeInProcessReports(rawId, (reports) => {
+    console.log(reports.map(formatInProcessReport).join('\n'))
+  })
 }

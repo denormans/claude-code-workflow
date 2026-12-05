@@ -168,12 +168,12 @@ check "7: the Stop payload's prompt id is passed to turn-succeeded" \
   "mailbox turn-succeeded --session s7 --prompt-id p-7"$'\n'"mailbox stop-gate --session s7 --payload-stdin"$'\n'"dashboard session turn-end --outcome finished --session s7"$'\n'"{\"session_id\":\"s7\",\"prompt_id\":\"p-7\",$TASKS}"$'\n'"dashboard session wait --session s7"$'\n'"{\"session_id\":\"s7\",\"prompt_id\":\"p-7\",$TASKS}" \
   "$(calls_log "$ROOT7")"
 
-# --- 8: an in-process subagent's stop records the wait but not a turn end -------------------------
+# --- 8: a stop with an agent_id touches nothing of the session's -----------------------------------
 ROOT8="$TMP_ROOT/c8"
 make_root "$ROOT8"
 GATE_OUTPUT=allow run_hook "$ROOT8" "{\"session_id\":\"s8\",\"agent_id\":\"a-8\",$TASKS}"
-check "8: a payload with an agent_id records the wait and no turn end" \
-  "mailbox turn-succeeded --session s8"$'\n'"mailbox stop-gate --session s8 --payload-stdin"$'\n'"dashboard session wait --session s8"$'\n'"{\"session_id\":\"s8\",\"agent_id\":\"a-8\",$TASKS}" \
+check "8: a payload with an agent_id runs no command" \
+  "" \
   "$(calls_log "$ROOT8")"
 
 echo

@@ -44,7 +44,9 @@ export const workflowStateFilePath = (rawSessionId: string): string =>
 
 export const loadWorkflowState = (rawSessionId: string): WorkflowState | null => {
   const content = load(sessionGlobalScope(rawSessionId), workflowName(rawSessionId))
-  if (content === null) return null
+  if (content === null) {
+    return null
+  }
   try {
     const raw = JSON.parse(content) as Partial<WorkflowState>
     const workflow = normalizeMarker(raw.workflow)
@@ -93,21 +95,66 @@ export const clearWorkflowState = (rawSessionId: string): void => {
   clearStore(sessionGlobalScope(rawSessionId), workflowName(rawSessionId))
 }
 
+// An in-process teammate shares its lead's session id, so its marker is a file of its own beside
+// the lead's. It holds a marker and nothing else: a bypass belongs to the session. The name must not
+// start with `workflow-`, because claude-usage's readWorkflowStateTicket takes the lead's ticket
+// from the first such file that has one.
+export const agentMarkerFilePath = (rawSessionId: string, agentId: string): string =>
+  storePath(sessionGlobalScope(rawSessionId), agentMarkerName(agentId))
+
+export const loadAgentMarker = (
+  rawSessionId: string,
+  agentId: string
+): WorkflowMarker | undefined => {
+  const content = load(sessionGlobalScope(rawSessionId), agentMarkerName(agentId))
+  if (content === null) {
+    return undefined
+  }
+  try {
+    return normalizeMarker((JSON.parse(content) as Partial<WorkflowState>).workflow)
+  } catch {
+    return undefined
+  }
+}
+
+export const markAgentEntered = (
+  rawSessionId: string,
+  agentId: string,
+  entry: { phase: string; key?: string }
+): void => {
+  const workflow: WorkflowMarker = {
+    phase: entry.phase,
+    enteredAt: new Date().toISOString(),
+    via: 'record-entry',
+    ...(entry.key !== undefined ? { key: entry.key } : {}),
+  }
+  atomicWrite(agentMarkerFilePath(rawSessionId, agentId), JSON.stringify({ workflow }, null, 2))
+}
+
+export const agentMarkerName = (agentId: string): string => `agent-workflow-${hashId(agentId)}.json`
+
 // Validates a raw marker read off disk (never trust it blank): a marker missing its required
 // `phase`/`enteredAt` strings must not be treated as "workflow entered" — that would open the
 // gate on `{"workflow":{}}` and print `phase=undefined` in the banner. Mirrors dashboard/state.ts's
 // loadState normalize-on-read discipline.
 const normalizeMarker = (raw: Partial<WorkflowMarker> | undefined): WorkflowMarker | undefined => {
-  if (raw === undefined || typeof raw.phase !== 'string' || typeof raw.enteredAt !== 'string')
+  if (raw === undefined || typeof raw.phase !== 'string' || typeof raw.enteredAt !== 'string') {
     return undefined
+  }
   // The blank-phase invariant belongs here, not just in the writers: this is the ONE place every
   // marker — from every current AND future writer — passes through before the gate ever sees it.
   // The run-layer guards (runBypass/runRecordEntry) stay as defense-in-depth, but this is what
   // actually closes the gap; dashboard/enter.ts's writer has no equivalent guard, so without this
   // check a blank-phase marker it wrote would open the gate.
-  if (raw.phase.trim().length === 0) return undefined
-  if (raw.key !== undefined && typeof raw.key !== 'string') return undefined
-  if (raw.via !== 'dashboard-enter' && raw.via !== 'record-entry') return undefined
+  if (raw.phase.trim().length === 0) {
+    return undefined
+  }
+  if (raw.key !== undefined && typeof raw.key !== 'string') {
+    return undefined
+  }
+  if (raw.via !== 'dashboard-enter' && raw.via !== 'record-entry') {
+    return undefined
+  }
   return {
     phase: raw.phase,
     enteredAt: raw.enteredAt,
@@ -117,7 +164,8 @@ const normalizeMarker = (raw: Partial<WorkflowMarker> | undefined): WorkflowMark
 }
 
 const normalizeBypass = (raw: Partial<WorkflowBypass> | undefined): WorkflowBypass | undefined => {
-  if (raw === undefined || typeof raw.reason !== 'string' || typeof raw.grantedAt !== 'string')
+  if (raw === undefined || typeof raw.reason !== 'string' || typeof raw.grantedAt !== 'string') {
     return undefined
+  }
   return { reason: raw.reason, grantedAt: raw.grantedAt }
 }

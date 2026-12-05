@@ -288,6 +288,92 @@ test('a check failing on the old head and again on a new head emits CI_FAILURE b
   assert.equal(failures(failing('abcdef1234'), failing('fedcba9876')), 1, 'new head stayed silent')
 })
 
+test('CI_FAILURE names how a check ended only when it was not a plain failure (FLOW-481)', () => {
+  const previous = awaitingReview({ ciChecks: { ci: 'pending' }, headSha: 'abcdef1234' })
+  const detail = (current: PrState): string | undefined =>
+    compareStates(previous, current).find((c) => c.type === 'CI_FAILURE')?.detail
+
+  assert.equal(
+    detail({ ...previous, ciChecks: { ci: 'failure' }, ciCheckEndings: { ci: 'timed-out' } }),
+    'Check "ci" failed (timed-out) (was: pending)'
+  )
+  assert.equal(
+    detail({ ...previous, ciChecks: { ci: 'failure' } }),
+    'Check "ci" failed (was: pending)'
+  )
+})
+
+test('a check that failed again on a new run wakes CI_FAILURE again (FLOW-481)', () => {
+  const failed = (links?: string): PrState =>
+    awaitingReview({
+      ciChecks: { ci: 'failure' },
+      headSha: 'abcdef1234',
+      ...(links === undefined ? {} : { ciFailureLinks: { ci: links } }),
+    })
+  const ciFailures = (previous: PrState, current: PrState) =>
+    compareStates(previous, current).filter((c) => c.type === 'CI_FAILURE')
+  const firstRun = 'https://github.com/o/r/actions/runs/7/job/1'
+  const rerun = 'https://github.com/o/r/actions/runs/7/job/2'
+
+  const again = ciFailures(failed(firstRun), failed(rerun))
+  assert.equal(again.length, 1, 'a rerun that failed before any poll saw it raised nothing')
+  assert.equal(again[0]?.detail, 'Check "ci" failed on a new run (was: failure)')
+  assert.equal(ciFailures(failed(firstRun), failed(firstRun)).length, 0, 'the same run re-emitted')
+  assert.equal(
+    ciFailures(failed(), failed(firstRun)).length,
+    0,
+    'saved state from before links were kept woke on its first poll'
+  )
+
+  const otherEntry = 'https://github.com/o/r/actions/runs/9/job/5'
+  assert.equal(
+    ciFailures(failed(`${firstRun} ${otherEntry}`), failed(otherEntry)).length,
+    0,
+    'a rerun of one of two failing entries woke before it failed'
+  )
+
+  const onNewHead = compareStates(failed(firstRun), {
+    ...failed(rerun),
+    headSha: 'fedcba9876',
+  }).filter((c) => c.type === 'CI_FAILURE')
+  assert.deepEqual(
+    onNewHead.map((c) => c.detail),
+    ['Check "ci" failed (was: failure)'],
+    'a new head with a failing check read as a failed rerun'
+  )
+
+  assert.equal(
+    ciFailures(failed(firstRun), failed('')).length,
+    0,
+    'a failing entry losing its link read as a new run'
+  )
+})
+
+test('a saved check named after an Object.prototype key reads as an ordinary check (FLOW-481)', () => {
+  const previous = awaitingReview({ ciChecks: { build: 'failure' }, headSha: 'abcdef1234' })
+  const current = awaitingReview({
+    ciChecks: { build: 'failure', constructor: 'failure' },
+    headSha: 'abcdef1234',
+  })
+  const details = compareStates(previous, current)
+    .filter((c) => c.type === 'CI_FAILURE')
+    .map((c) => c.detail)
+  assert.deepEqual(details, ['Check "constructor" failed (was: pending)'])
+})
+
+test('failing check links survive the store round-trip (FLOW-481)', () => {
+  withIsolatedStore('flow-481-failure-links-roundtrip', () => {
+    mkdirSync(storeDir(), { recursive: true })
+    saveState('7', 'owner/repo', {
+      ...awaitingReview({ ciChecks: { ci: 'failure' } }),
+      ciFailureLinks: { ci: 'https://github.com/o/r/actions/runs/7/job/1' },
+    })
+    assert.deepEqual(loadState('7', 'owner/repo')?.ciFailureLinks, {
+      ci: 'https://github.com/o/r/actions/runs/7/job/1',
+    })
+  })
+})
+
 // --- FLOW-464: a reply inside a known thread ---
 
 const withReplies = (threads: PrState['threadComments']): PrState => ({

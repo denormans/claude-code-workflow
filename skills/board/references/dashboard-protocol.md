@@ -484,10 +484,11 @@ With `ai-workflow-app` reachable, `item consume --item "<id>"` needs no session 
 
 A blocker you discovered and scoped is yours to work, not a handoff; if you are blocked and waiting on the user, the board must say so (post the blocking item) *before* you go quiet — an `active` node with nothing happening is a lie.
 
-**A stop-gate block with no open item is an instruction to keep working, not to park.** When the
-Stop hook blocks and names no pending dashboard item, nothing on the board is waiting on an answer,
-so there is nothing the wake mod could wake you for right now. With an item open, the Stop gate
-allows the stop, because the wake mod checks the board while the session is idle.
+**A stop-gate block with no open item and no PR owing one is an instruction to keep working, not to
+park.** When the Stop hook blocks and names no pending dashboard item and no PR owing one, nothing
+on the board is waiting on an answer, so there is nothing the wake mod could wake you for right
+now. With an item open, the Stop gate allows the stop, because the wake mod checks the board while
+the session is idle.
 
 Carry on with the active plan instead. End the turn **only** if you can name a specific pending
 thing and the event that will wake you — a teammate you have messaged who owes you a reply, a

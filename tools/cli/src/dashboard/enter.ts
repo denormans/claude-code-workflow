@@ -1,7 +1,7 @@
 import { markWorkflowEntered } from '../workflow-state/state.ts'
 import { dashboardAvailable, flagValueArgs, invokeDashboard } from './invoke.ts'
 import { resolveRawSessionId, tryResolveRawSessionId } from './session-id.ts'
-import { loadState, refuseCorruptState, saveState, stateFileIsCorrupt } from './state.ts'
+import { refuseCorruptState, stateFileIsCorrupt, updateState } from './state.ts'
 import { reproducesDeclarationGrammar } from './item.ts'
 import { runRefreshReturn } from './return-link.ts'
 import {
@@ -283,21 +283,28 @@ export const runEnter = (
     // untitled node).
     title: workflowEntry ? (title ?? existingNode?.title) : existingNode?.title,
   })
-  const existing = loadState(nodeId)
-  // Preserve any already-tracked open items on re-entry — a fresh node has none; re-entering
-  // an active node must not wipe its open-item tracking.
-  const openItemIds = existing?.openItemIds ?? []
-  // `parentId` coalesces with the established value the same way the backend register.ts upsert's
-  // preserve-if-already-set behavior does, so a re-enter without --parent-key (or with a different
-  // one) doesn't clobber the node's real, already-recorded parent locally and send `leave` to the
-  // wrong ancestor.
-  saveState(nodeId, {
-    ...(existing ?? {}),
-    registered: true,
-    phase,
-    openItemIds,
-    parentId: existing?.parentId ?? localParentId,
+  const recorded = updateState(nodeId, (existing) => {
+    // The file may have turned unreadable since the check above, and saving over it would destroy
+    // what it records.
+    if (stateFileIsCorrupt(nodeId)) return null
+    return {
+      ...(existing ?? {}),
+      registered: true,
+      phase,
+      // Preserve any already-tracked open items on re-entry — a fresh node has none; re-entering
+      // an active node must not wipe its open-item tracking.
+      openItemIds: existing?.openItemIds ?? [],
+      // `parentId` coalesces with the established value the same way the backend register.ts
+      // upsert's preserve-if-already-set behavior does, so a re-enter without --parent-key (or with
+      // a different one) doesn't clobber the node's real, already-recorded parent locally and send
+      // `leave` to the wrong ancestor.
+      parentId: existing?.parentId ?? localParentId,
+    }
   })
+  if (recorded === null) {
+    refuseCorruptState(nodeId, 'enter')
+    return
+  }
   if (key === undefined) {
     runRefreshReturn(undefined, session)
   }

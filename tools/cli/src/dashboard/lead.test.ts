@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  findClaudePid,
   findLeadSessionId,
   findTeammateIdentity,
   parseProcessTable,
@@ -85,6 +86,45 @@ test('findTeammateIdentity: names the teammate row two levels up, and nothing fo
     ),
     undefined
   )
+})
+
+test('findClaudePid: the nearest claude wins over an outer one', () => {
+  const rows: ProcessRow[] = [
+    { pid: 10, ppid: 1, command: 'claude --resume x' },
+    { pid: 20, ppid: 10, command: '/bin/bash -c claude -p hi' },
+    { pid: 30, ppid: 20, command: 'claude -p hi' },
+    { pid: 40, ppid: 30, command: 'node main.ts mailbox check' },
+  ]
+
+  assert.equal(findClaudePid(rows, 40), 30)
+})
+
+test('findClaudePid: a versioned install is claude, and a shell naming a .claude path is not', () => {
+  const rows: ProcessRow[] = [
+    {
+      pid: 10,
+      ppid: 1,
+      command:
+        '/Users/x/.local/share/claude/versions/2.1.332 --agent-id impl@team-x --agent-name impl',
+    },
+    {
+      pid: 20,
+      ppid: 10,
+      command: '/bin/bash -c source /Users/x/.claude/shell-snapshots/s.sh',
+    },
+    { pid: 30, ppid: 20, command: 'node main.ts mailbox check' },
+  ]
+
+  assert.equal(findClaudePid(rows, 30), 10)
+})
+
+test('findClaudePid: no claude ancestor finds nothing', () => {
+  const rows: ProcessRow[] = [
+    { pid: 10, ppid: 1, command: '/bin/zsh -l' },
+    { pid: 30, ppid: 10, command: 'node main.ts mailbox check' },
+  ]
+
+  assert.equal(findClaudePid(rows, 30), undefined)
 })
 
 test('parseProcessTable: reads pid, ppid and the whole command, skipping blank lines', () => {

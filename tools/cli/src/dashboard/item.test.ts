@@ -9,6 +9,7 @@ import {
   rmSync,
   chmodSync,
 } from 'node:fs'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -74,6 +75,53 @@ const writeConversationStub = (dir: string): string => {
       `  echo '{"id":"conv-node","parentId":null,"lifecycle":"active"}'; exit 0\n` +
       `fi\n` +
       `echo '{"itemId":"item-1"}'\nexit 0\n`
+  )
+  chmodSync(path, 0o755)
+  return path
+}
+
+// The real CLI's `session list` rejects a `--lifecycle` outside active|ended|closed with exit 2 and
+// no JSON (ai-review-tool `sessionListCommand`'s lifecycle enum). This stub does the same, answers a
+// bare `session list` with one root for `sessionId` in `lifecycle`, answers `session register` with
+// a fresh active node, and every other verb with an itemId.
+const writeRootLifecycleStub = (dir: string, sessionId: string, lifecycle: string): string => {
+  const path = join(dir, 'ai-workflow-app')
+  const rows = JSON.stringify([
+    {
+      session: {
+        id: 'board-root',
+        systemId: 'claude-workflow',
+        externalId: sessionId,
+        title: 't',
+        phase: 'implementation',
+        lifecycle,
+        parentId: null,
+      },
+      openItemCount: 0,
+    },
+  ])
+  writeFileSync(
+    path,
+    [
+      '#!/usr/bin/env bash',
+      `echo "$@" >> ${JSON.stringify(join(dir, 'calls.log'))}`,
+      'prev=""',
+      'for arg in "$@"; do',
+      '  if [ "$prev" = "--lifecycle" ] && [ "$arg" != active ] && [ "$arg" != ended ] && [ "$arg" != closed ]; then',
+      '    echo "Expected \\"$arg\\" to be one of (active|ended|closed)" >&2; exit 2',
+      '  fi',
+      '  prev="$arg"',
+      'done',
+      'if [ "$1 $2" = "session list" ]; then',
+      `  printf '%s\\n' ${JSON.stringify(rows)}; exit 0`,
+      'fi',
+      'if [ "$1 $2" = "session register" ]; then',
+      `  echo '{"id":"conv-node","parentId":null,"lifecycle":"active"}'; exit 0`,
+      'fi',
+      `echo '{"itemId":"item-1"}'`,
+      'exit 0',
+      '',
+    ].join('\n')
   )
   chmodSync(path, 0o755)
   return path
@@ -248,6 +296,7 @@ const captureStdoutAssertingSuccess = (fn: () => void): string => {
 let tmpDir: string
 let origBin: string | undefined
 let origSessionId: string | undefined
+let origLockWait: string | undefined
 let homeDir: string
 let origHome: string | undefined
 
@@ -260,6 +309,7 @@ beforeEach(() => {
   // handled no-op), never fall through resolveDashboardBin's PATH lookup to the REAL installed
   // ai-workflow-app and drive it against the real board database. Wired tests overwrite this.
   process.env.AI_WORKFLOW_APP_BIN = join(tmpDir, 'no-such-ai-workflow-app')
+  origLockWait = process.env.DASHBOARD_STATE_LOCK_WAIT_MS
   origSessionId = process.env.CLAUDE_CODE_SESSION_ID
   const uniqueId = tmpDir.replace(/[^a-zA-Z0-9]/g, '-').slice(-32)
   process.env.CLAUDE_CODE_SESSION_ID = `test-item-session-${uniqueId}`
@@ -274,6 +324,8 @@ afterEach(() => {
   else process.env.AI_WORKFLOW_APP_BIN = origBin
   if (origSessionId === undefined) delete process.env.CLAUDE_CODE_SESSION_ID
   else process.env.CLAUDE_CODE_SESSION_ID = origSessionId
+  if (origLockWait === undefined) delete process.env.DASHBOARD_STATE_LOCK_WAIT_MS
+  else process.env.DASHBOARD_STATE_LOCK_WAIT_MS = origLockWait
   if (origHome === undefined) delete process.env.HOME
   else process.env.HOME = origHome
   try {
@@ -560,6 +612,40 @@ test('runItemAdd: an existing node is used as-is — no conversation node is ope
   const calls = readCalls(tmpDir)
   assert.equal(calls.filter((c) => c.startsWith('session register')).length, 0)
   assert.ok(calls.some((c) => c.startsWith(`item add --session ${sessionId}`)))
+  assert.deepEqual(JSON.parse(stdoutOut), { itemId: 'item-1' })
+})
+
+test('runItemAdd: a paused board root with an empty registry is used — no new node, the item posts to it', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  process.env.AI_WORKFLOW_APP_BIN = writeRootLifecycleStub(tmpDir, sessionId, 'paused')
+
+  const stdoutOut = captureStdoutAssertingSuccess(() => runItemAdd('question', 'Q?', questionDecl))
+
+  const calls = readCalls(tmpDir)
+  assert.equal(
+    calls.filter((c) => c.startsWith('session register')).length,
+    0,
+    'a paused root is this session’s node, so no conversation node opens'
+  )
+  assert.ok(
+    calls.some((c) => c.startsWith('item add --session board-root')),
+    'the item posts to the paused root'
+  )
+  assert.deepEqual(JSON.parse(stdoutOut), { itemId: 'item-1' })
+})
+
+test('runItemAdd: an ended board root with an empty registry still opens a new node', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  process.env.AI_WORKFLOW_APP_BIN = writeRootLifecycleStub(tmpDir, sessionId, 'ended')
+
+  const stdoutOut = captureStdoutAssertingSuccess(() => runItemAdd('question', 'Q?', questionDecl))
+
+  const calls = readCalls(tmpDir)
+  const registerAt = calls.findIndex((c) => c.startsWith('session register'))
+  assert.ok(registerAt >= 0, 'an ended root is over, so a new node opens')
+  const postAt = calls.findIndex((c) => c.startsWith('item add --session conv-node'))
+  assert.ok(postAt > registerAt, 'the item posts to the new node, not the ended one')
+  assert.equal(calls.filter((c) => c.startsWith('item add --session board-root')).length, 0)
   assert.deepEqual(JSON.parse(stdoutOut), { itemId: 'item-1' })
 })
 
@@ -5650,9 +5736,18 @@ test('info note: question and approval flags are refused, each named', () => {
   assert.equal(
     stderrOut,
     'dashboard: --approval-kind, --recommend, --stalls, --why-mine, --defer only apply to --type question or approval — this item is --type info.\n' +
-      'A note asks the user for nothing, so there is no decision, recommendation, wait or deferral for these flags to declare.\n' +
+      'A note asks the user for nothing, so there is no decision, recommendation, wait, deferral or answer owner for these flags to declare.\n' +
       'Drop --approval-kind, --recommend, --stalls, --why-mine, --defer, or post this as --type question if it needs an answer (skills/board/references/dashboard-protocol.md §8).\n'
   )
+  assert.equal(getRequestedExitCode(), 1, 'exit code is exactly 1')
+})
+
+test('info note: --agent is refused rather than silently dropping the owner', () => {
+  const { sessionId } = setUpQuestionStub()
+  const stderrOut = assertRefused(sessionId, () =>
+    runItemAdd('info', 'A note', { agent: 'aimpl-0123456789abcdef' })
+  )
+  assert.match(stderrOut, /^dashboard: --agent only applies to --type question or approval/)
   assert.equal(getRequestedExitCode(), 1, 'exit code is exactly 1')
 })
 
@@ -5772,6 +5867,1024 @@ test('--defer keeps references on the queued entry, and flush-deferred posts the
     call?.includes('--type question --related comment-7 --prompt File a ticket'),
     `the flushed post carries the queued reference, got: ${String(call)}`
   )
+})
+
+// ---------------------------------------------------------------------------
+// Tests: items posted by another agent (FLOW-484)
+// ---------------------------------------------------------------------------
+
+/** Stub that refuses a call naming one of the given item ids with that id's stderr message and
+ * exit 1, and answers every other call with `{}`. */
+const writeRefusingStub = (dir: string, refusals: Record<string, string>): string => {
+  const path = join(dir, 'ai-workflow-app')
+  const cases = Object.entries(refusals)
+    .map(([id, message]) => `  *" --item ${id}") echo ${JSON.stringify(message)} >&2; exit 1 ;;\n`)
+    .join('')
+  writeFileSync(
+    path,
+    `#!/usr/bin/env bash\n` +
+      `echo "$@" >> ${JSON.stringify(join(dir, 'calls.log'))}\n` +
+      `case " $*" in\n${cases}  *) echo '{}' ;;\nesac\n`
+  )
+  chmodSync(path, 0o755)
+  return path
+}
+
+const OWNER_AGENT = 'aimpl-0123456789abcdef'
+
+const holdFilePath = (sessionId: string): string =>
+  join(homeDir, '.claude', 'workflow-state', 'permission', `${sessionId}.${OWNER_AGENT}`)
+
+/** What hooks/permission-hold.sh leaves while an agent's hold is live: `<item id> <target>`. */
+const writeHoldFile = (sessionId: string, itemId: string): void => {
+  mkdirSync(dirname(holdFilePath(sessionId)), { recursive: true })
+  writeFileSync(holdFilePath(sessionId), `${itemId} node-1\n`)
+}
+
+/** A node whose ledger holds `openItemIds`, with `item-own` owned by an agent whose hold is live
+ * unless `hold` says otherwise. */
+const seedOwnedItem = (
+  sessionId: string,
+  openItemIds = ['item-own', 'item-lead'],
+  hold: string | null = 'item-own'
+): void => {
+  registerRootNode(sessionId)
+  saveState(sessionId, {
+    registered: true,
+    phase: 'impl',
+    openItemIds,
+    ownerAgentIds: { 'item-own': OWNER_AGENT },
+  })
+  if (hold !== null) {
+    writeHoldFile(sessionId, hold)
+  }
+}
+
+test('runItemAdd --agent: the posted item is recorded as that agent’s and the board is not told', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"itemId":"item-appr-9"}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+
+  captureStdout(() => runItemAdd('approval', 'Allow Bash?', { agent: 'aimpl-0123456789abcdef' }))
+
+  assert.deepEqual(loadState(sessionId)!.ownerAgentIds, {
+    'item-appr-9': 'aimpl-0123456789abcdef',
+  })
+  assert.equal(
+    readCalls(tmpDir).filter((call) => call.includes('item add')).length,
+    1,
+    'the item was posted'
+  )
+  assert.ok(!readRawCalls(tmpDir).includes('--agent'), 'the board is not given --agent')
+})
+
+test('runItemAdd --agent: a malformed agent id is refused before anything is posted', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"itemId":"item-appr-9"}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() => runItemAdd('approval', 'Allow Bash?', { agent: 'bad id/..' }))
+  })
+
+  assert.equal(
+    stderrOut,
+    'dashboard: --agent must be an agent id made of letters, digits, "_" and "-" — got: bad id/..\n'
+  )
+  assert.equal(stdoutOut, '')
+  assert.equal(exitCodeIsError(), true)
+  assert.deepEqual(readCalls(tmpDir), [], 'nothing reached the board')
+  assert.equal(loadState(sessionId), null, 'nothing was recorded')
+})
+
+const OWNED_CONSUME_NOTE =
+  'dashboard: consume --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item consume --item "<id>"`\n'
+
+const COMMENTS_NOTE =
+  'dashboard: consume --all did not consume released comments — read them with `dashboard comments`, then `dashboard item consume --item "<id>"` for each\n'
+
+test('runItemConsume --all: leaves another agent’s item and consumes the lead’s', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId)
+
+  const stderrOut = captureStderr(() => runItemConsume(undefined, true))
+
+  assert.deepEqual(readCalls(tmpDir), [`consume --session ${sessionId} --item item-lead`])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own'])
+  assert.deepEqual(loadState(sessionId)!.ownerAgentIds, {
+    'item-own': 'aimpl-0123456789abcdef',
+  })
+  assert.equal(stderrOut, OWNED_CONSUME_NOTE + COMMENTS_NOTE)
+  assert.equal(exitCodeIsError(), false)
+})
+
+/** `consume --all` with `item-own` owned by an agent whose hold file reads `hold` (no file for null). */
+const consumeAllWithHold = (hold: string | null): string => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(
+    tmpDir,
+    0,
+    '{"consumed":2,"ids":["item-own","item-lead"]}'
+  )
+  seedOwnedItem(sessionId, ['item-own', 'item-lead'], hold)
+
+  return captureStderr(() => runItemConsume(undefined, true))
+}
+
+const assertOwnerDropped = (stderrOut: string): void => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  assert.deepEqual(readCalls(tmpDir), [`consume --session ${sessionId} --all`])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, [])
+  assert.equal(loadState(sessionId)!.ownerAgentIds, undefined, 'the stale owner is dropped')
+  assert.equal(stderrOut, '', 'no skip line and no comments note: the batch call ran')
+}
+
+test('runItemConsume --all: an owner whose hold file is gone no longer owns the item', () => {
+  assertOwnerDropped(consumeAllWithHold(null))
+})
+
+test('runItemConsume --all: an owner whose hold file names another item no longer owns the item, and the live hold keeps the call per item', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+
+  const stderrOut = consumeAllWithHold('item-other')
+
+  assert.deepEqual(readCalls(tmpDir), [
+    `consume --session ${sessionId} --item item-own`,
+    `consume --session ${sessionId} --item item-lead`,
+  ])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, [])
+  assert.equal(loadState(sessionId)!.ownerAgentIds, undefined, 'the stale owner is dropped')
+  assert.equal(stderrOut, COMMENTS_NOTE)
+})
+
+test('runItemConsume --all: a pending hold file keeps the item owned', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  seedOwnedItem(sessionId, ['item-own', 'item-lead'], 'pending')
+
+  const stderrOut = captureStderr(() => runItemConsume(undefined, true))
+
+  assert.deepEqual(readCalls(tmpDir), [`consume --session ${sessionId} --item item-lead`])
+  assert.deepEqual(loadState(sessionId)!.ownerAgentIds, { 'item-own': OWNER_AGENT })
+  assert.equal(stderrOut, OWNED_CONSUME_NOTE + COMMENTS_NOTE)
+})
+
+test('runItemWithdraw --all: a pending hold file keeps the item owned', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  seedOwnedItem(sessionId, ['item-own', 'item-lead'], 'pending')
+
+  const stderrOut = captureStderr(() => runItemWithdraw(undefined, true))
+
+  assert.deepEqual(readCalls(tmpDir), ['item withdraw --item item-lead'])
+  assert.deepEqual(loadState(sessionId)!.ownerAgentIds, { 'item-own': OWNER_AGENT })
+  assert.equal(
+    stderrOut,
+    'dashboard: withdraw --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item withdraw --item "<id>"`\n'
+  )
+})
+
+const UNCONFIRMED_CONSUME_NOTE =
+  "dashboard: consume --all skipped 1 item(s) whose owner's hold could not be confirmed: item-own — left alone; run `dashboard item consume --all` again once the hold can be read\n"
+
+const assertOwnerKeptUnconfirmed = (): void => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const stderrOut = captureStderr(() => runItemConsume(undefined, true))
+
+  assert.deepEqual(readCalls(tmpDir), [`consume --session ${sessionId} --item item-lead`])
+  assert.deepEqual(loadState(sessionId)!.ownerAgentIds, { 'item-own': OWNER_AGENT })
+  assert.equal(stderrOut, UNCONFIRMED_CONSUME_NOTE + COMMENTS_NOTE)
+}
+
+test('runItemConsume --all: a hold file that cannot be read keeps the owner and leaves the item', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  seedOwnedItem(sessionId, ['item-own', 'item-lead'], null)
+  mkdirSync(holdFilePath(sessionId), { recursive: true })
+
+  assertOwnerKeptUnconfirmed()
+})
+
+test('runItemConsume --all: an empty hold file keeps the owner and is reported as unconfirmed', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  seedOwnedItem(sessionId, ['item-own', 'item-lead'], null)
+  mkdirSync(dirname(holdFilePath(sessionId)), { recursive: true })
+  writeFileSync(holdFilePath(sessionId), '')
+
+  assertOwnerKeptUnconfirmed()
+})
+
+/** Runs `run` with no raw session id in the environment, restoring it afterwards. State written and
+ * read inside lives in the no-session partition. */
+const withoutRawSessionId = (run: (nodeId: string) => void): void => {
+  const nodeId = process.env.CLAUDE_CODE_SESSION_ID!
+  delete process.env.CLAUDE_CODE_SESSION_ID
+  try {
+    run(nodeId)
+  } finally {
+    process.env.CLAUDE_CODE_SESSION_ID = nodeId
+  }
+}
+
+test('runItemConsume --all: with no raw session id, a hold file absent under the node id keeps the owner', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+
+  withoutRawSessionId((nodeId) => {
+    seedOwnedItem(nodeId, ['item-own', 'item-lead'], null)
+
+    const stderrOut = captureStderr(() => runItemConsume(undefined, true, nodeId))
+
+    assert.deepEqual(readCalls(tmpDir), [`consume --session ${nodeId} --item item-lead`])
+    assert.deepEqual(loadState(nodeId)!.ownerAgentIds, { 'item-own': OWNER_AGENT })
+    assert.equal(stderrOut, UNCONFIRMED_CONSUME_NOTE + COMMENTS_NOTE)
+  })
+})
+
+test('runItemConsume --all: with no raw session id, a live hold file under the node id still owns the item', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+
+  withoutRawSessionId((nodeId) => {
+    seedOwnedItem(nodeId, ['item-own', 'item-lead'])
+
+    const stderrOut = captureStderr(() => runItemConsume(undefined, true, nodeId))
+
+    assert.equal(stderrOut, OWNED_CONSUME_NOTE + COMMENTS_NOTE)
+  })
+})
+
+test('runItemConsume --all with an owned item: an unread item and an unreleased item are left alone as --all leaves them', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {
+    'item-unread':
+      "Item's answer has not been marked read — read it with 'answers' before consuming it: item-unread",
+    'item-pending': 'Item is not released (state: open): item-pending',
+  })
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-unread', 'item-pending', 'item-lead'])
+
+  const stderrOut = captureStderr(() => runItemConsume(undefined, true))
+
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own', 'item-unread', 'item-pending'])
+  assert.equal(
+    stderrOut,
+    'dashboard: consume --all skipped 1 item(s) whose answers have not been read yet — they are still released; read them with `dashboard answers`, then consume again\n' +
+      OWNED_CONSUME_NOTE +
+      COMMENTS_NOTE
+  )
+  assert.equal(exitCodeIsError(), false, 'a skip is not a failure, as with the board’s --all')
+})
+
+test('runItemConsume --all with an owned item: a failed call is reported, the loop goes on, and the exit is non-zero', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, { 'item-bad': 'board unreachable' })
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-bad', 'item-lead'])
+
+  const stderrOut = captureStderr(() => runItemConsume(undefined, true))
+
+  assert.deepEqual(
+    readCalls(tmpDir),
+    [
+      `consume --session ${sessionId} --item item-bad`,
+      `consume --session ${sessionId} --item item-lead`,
+    ],
+    'the call after the failure still ran'
+  )
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own', 'item-bad'])
+  assert.equal(
+    stderrOut,
+    `dashboard: ai-workflow-app consume --session ${sessionId} --item item-bad failed: board unreachable\n` +
+      OWNED_CONSUME_NOTE +
+      'dashboard: consume --all did not finish: 1 item(s) failed: item-bad\n' +
+      COMMENTS_NOTE
+  )
+  assert.equal(exitCodeIsError(), true)
+})
+
+test('runItemConsume --item: consumes another agent’s item and drops its owner', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId)
+
+  runItemConsume('item-own', false)
+
+  assert.deepEqual(readCalls(tmpDir), ['consume --item item-own', 'item show --item item-own'])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-lead'])
+  assert.equal(loadState(sessionId)!.ownerAgentIds, undefined)
+})
+
+test('runItemWithdraw --all: leaves another agent’s open item and withdraws the lead’s', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId)
+
+  const stderrOut = captureStderr(() => {
+    assert.equal(runItemWithdraw(undefined, true), true)
+  })
+
+  assert.deepEqual(readCalls(tmpDir), ['item withdraw --item item-lead'])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own'])
+  assert.equal(
+    stderrOut,
+    'dashboard: withdraw --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item withdraw --item "<id>"`\n'
+  )
+})
+
+test('runItemWithdraw --all with an owned item: a released item is left as --all leaves it, a failed call is reported and the loop goes on', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {
+    'item-released':
+      'Item item-released is released; only open, draft or ready items can be withdrawn',
+    'item-bad': 'board unreachable',
+  })
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-released', 'item-bad', 'item-lead'])
+
+  let succeeded = true
+  const stderrOut = captureStderr(() => {
+    succeeded = runItemWithdraw(undefined, true)
+  })
+
+  assert.equal(succeeded, false, 'a partial failure is not reported as success')
+  assert.deepEqual(readCalls(tmpDir), [
+    'item withdraw --item item-released',
+    'item withdraw --item item-bad',
+    'item withdraw --item item-lead',
+  ])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own', 'item-released', 'item-bad'])
+  assert.equal(
+    stderrOut,
+    'dashboard: ai-workflow-app item withdraw --item item-bad failed: board unreachable\n' +
+      'dashboard: withdraw --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item withdraw --item "<id>"`\n' +
+      'dashboard: withdraw --all did not finish: 1 item(s) failed: item-bad\n'
+  )
+  assert.equal(exitCodeIsError(), true)
+})
+
+test('runItemAdd --agent with --defer: refused before anything is queued or posted', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"itemId":"item-q-1"}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() =>
+      runItemAdd('question', 'Defer this?', {
+        agent: OWNER_AGENT,
+        defer: true,
+        stalls: 'none',
+        whyMine: 'scope',
+        recommend: 'Yes',
+      })
+    )
+  })
+
+  assert.equal(
+    stderrOut,
+    'dashboard: --agent cannot be combined with --defer — a queued question is posted later without an owner. Drop --defer to post it now, or drop --agent\n'
+  )
+  assert.equal(stdoutOut, '')
+  assert.equal(exitCodeIsError(), true)
+  assert.deepEqual(readCalls(tmpDir), [], 'nothing reached the board')
+  assert.equal(loadState(sessionId), null, 'nothing was queued')
+})
+
+/** Stub that answers `{}` to its first call and removes itself, so every later resolve finds no
+ * executable. */
+const writeSelfRemovingStub = (dir: string): string => {
+  const path = join(dir, 'ai-workflow-app')
+  writeFileSync(
+    path,
+    `#!/usr/bin/env bash\necho "$@" >> ${JSON.stringify(join(dir, 'calls.log'))}\nrm -- "$0"\necho '{}'\n`
+  )
+  chmodSync(path, 0o755)
+  return path
+}
+
+const BACKEND_GONE_NOTE = 'dashboard: ai-workflow-app is no longer available — stopped early\n'
+
+test('runItemWithdraw --all with an owned item: a backend that disappears mid-loop is a failure and leaves the rest retryable', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeSelfRemovingStub(tmpDir)
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-a', 'item-b'])
+
+  let succeeded = true
+  const stderrOut = captureStderr(() => {
+    succeeded = runItemWithdraw(undefined, true)
+  })
+
+  assert.equal(succeeded, false)
+  assert.deepEqual(readCalls(tmpDir), ['item withdraw --item item-a'])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own', 'item-b'])
+  assert.equal(
+    stderrOut,
+    BACKEND_GONE_NOTE +
+      'dashboard: withdraw --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item withdraw --item "<id>"`\n' +
+      'dashboard: withdraw --all did not finish: 1 item(s) failed: item-b\n'
+  )
+  assert.equal(exitCodeIsError(), true)
+})
+
+test('runItemConsume --all with an owned item: a backend that disappears mid-loop is a failure and leaves the rest retryable', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeSelfRemovingStub(tmpDir)
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-a', 'item-b'])
+
+  const stderrOut = captureStderr(() => runItemConsume(undefined, true))
+
+  assert.deepEqual(readCalls(tmpDir), [`consume --session ${sessionId} --item item-a`])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own', 'item-b'])
+  assert.equal(
+    stderrOut,
+    BACKEND_GONE_NOTE +
+      OWNED_CONSUME_NOTE +
+      'dashboard: consume --all did not finish: 1 item(s) failed: item-b\n' +
+      COMMENTS_NOTE
+  )
+  assert.equal(exitCodeIsError(), true)
+})
+
+test('runItemAdd --agent: a post made while another process holds the state lock waits and keeps both owners', async () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"itemId":"item-parent"}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  saveState(sessionId, { registered: true, phase: 'impl', openItemIds: [] })
+  const { exited } = await spawnLockHolder('state-lock.child.ts', sessionId)
+
+  captureStdout(() => runItemAdd('approval', 'Allow Bash?', { agent: OWNER_AGENT }))
+
+  assert.equal(await exited, 0)
+  assert.deepEqual(loadState(sessionId)!.ownerAgentIds, {
+    'item-child': 'achild-0123456789abcdef',
+    'item-parent': OWNER_AGENT,
+  })
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-child', 'item-parent'])
+})
+
+const READY_DEADLINE_MS = 15_000
+
+/** Spawns `childFile` holding the node's state lock and resolves once it has taken it. Throws,
+ * after killing the child, if the child exits, fails to spawn, or misses READY_DEADLINE_MS first.
+ * `exited` settles with its exit code. The child keeps the lock for its own short hold, or, when
+ * `heldUntilRelease` is set, until the test creates `releasePath`. */
+const spawnLockHolder = async (
+  childFile: string,
+  sessionId: string,
+  heldUntilRelease = false,
+  damage?: string
+): Promise<{ exited: Promise<number | null>; releasePath: string; child: ChildProcess }> => {
+  const readyPath = join(tmpDir, `${childFile}-ready`)
+  const releasePath = join(tmpDir, `${childFile}-release`)
+  const child = spawn(
+    process.execPath,
+    [
+      '--experimental-transform-types',
+      join(import.meta.dirname, childFile),
+      sessionId,
+      readyPath,
+      ...(heldUntilRelease ? [releasePath] : []),
+      ...(damage !== undefined ? [damage] : []),
+    ],
+    { stdio: 'inherit' }
+  )
+  const end: { reason?: string } = {}
+  const exited = new Promise<number | null>((resolve) => {
+    child.on('error', (error) => {
+      end.reason = `failed to spawn: ${error.message}`
+      resolve(null)
+    })
+    child.on('close', (code, signal) => {
+      end.reason ??= `exited with ${code ?? signal}`
+      resolve(code)
+    })
+  })
+  const deadline = Date.now() + READY_DEADLINE_MS
+  while (!existsSync(readyPath)) {
+    if (end.reason !== undefined || Date.now() > deadline) {
+      child.kill()
+      throw new Error(
+        `${childFile} ${end.reason ?? 'did not signal readiness in time'} before taking the lock`
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return { exited, releasePath, child }
+}
+
+test('runItemAdd --defer: a defer made while another process holds the lock gets the next id', async () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  saveState(sessionId, { registered: true, phase: 'impl', openItemIds: [] })
+  const { exited } = await spawnLockHolder('defer-race.child.ts', sessionId)
+
+  const stdoutOut = captureStdout(() =>
+    runItemAdd('question', 'Second?', { ...questionDecl, defer: true })
+  )
+
+  assert.equal(await exited, 0)
+  assert.equal(stdoutOut, '{"deferredId":"q2"}\n')
+  const state = loadState(sessionId)!
+  assert.deepEqual(
+    state.deferredQuestions?.map((entry) => entry.id),
+    ['q1', 'q2']
+  )
+  assert.equal(state.deferredIdCounter, 2)
+  assert.equal(
+    state.deferredQuestions?.[1]?.deferredAtPhase,
+    'review',
+    'the entry carries the phase saved under the lock, not the one read before it'
+  )
+})
+
+test('runItemDropDeferred: a drop of an id another process dropped while this one waited finds nothing', async () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  saveState(sessionId, {
+    registered: true,
+    phase: 'impl',
+    openItemIds: [],
+    deferredQuestions: [
+      {
+        id: 'q1',
+        lede: 'First?',
+        body: '',
+        recommend: 'Yes',
+        whyMine: 'scope',
+        deferredAtPhase: 'impl',
+      },
+    ],
+    deferredIdCounter: 1,
+  })
+  const { exited } = await spawnLockHolder('drop-race.child.ts', sessionId)
+
+  resetExitCode()
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() => runItemDropDeferred('q1', 'answered'))
+  })
+
+  assert.equal(await exited, 0)
+  assert.equal(stdoutOut, '')
+  assert.equal(exitCodeIsError(), true)
+  assert.match(
+    stderrOut,
+    /^dashboard: no deferred question with id "q1" on this node — queued ids: \(none\)\n/
+  )
+})
+
+/** Seeds a readable node state with a queued q1, then starts a holder that damages the state file
+ * while it holds the lock. Resolves once the holder has the lock; `exited` settles with its code. */
+const startCorruptingHolder = async (
+  sessionId: string,
+  damage?: string
+): Promise<{ exited: Promise<number | null> }> => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{}')
+  registerRootNode(sessionId)
+  saveState(sessionId, {
+    registered: true,
+    phase: 'impl',
+    openItemIds: [],
+    deferredQuestions: [
+      {
+        id: 'q1',
+        lede: 'First?',
+        body: '',
+        recommend: 'Yes',
+        whyMine: 'scope',
+        deferredAtPhase: 'impl',
+      },
+    ],
+    deferredIdCounter: 1,
+  })
+  return spawnLockHolder('corrupt-race.child.ts', sessionId, false, damage)
+}
+
+// Valid JSON that loadState still reads as an object, with a field stateFileIsCorrupt rejects.
+const SHAPE_INVALID_STATE =
+  '{"registered":true,"phase":"impl","openItemIds":[],"deferredQuestions":[],"deferredIdCounter":1.5}'
+
+test('runItemAdd --defer: a state file that turns shape-invalid while the call waits for the lock is refused, not replaced', async () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const { exited } = await startCorruptingHolder(sessionId, SHAPE_INVALID_STATE)
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() =>
+      runItemAdd('question', 'Second?', { ...questionDecl, defer: true })
+    )
+  })
+
+  assert.equal(await exited, 0)
+  assert.equal(stdoutOut, '')
+  assert.match(stderrOut, /refusing to queue this deferred question/)
+  assert.equal(exitCodeIsError(), true)
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), SHAPE_INVALID_STATE)
+})
+
+test('runItemDropDeferred: a state file that turns shape-invalid while the call waits for the lock is refused, not rewritten', async () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const { exited } = await startCorruptingHolder(sessionId, SHAPE_INVALID_STATE)
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() => runItemDropDeferred('q1', 'answered'))
+  })
+
+  assert.equal(await exited, 0)
+  assert.equal(stdoutOut, '')
+  assert.match(stderrOut, /refusing to drop this deferred question/)
+  assert.equal(exitCodeIsError(), true)
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), SHAPE_INVALID_STATE)
+})
+
+test('runItemAdd --defer: a state file that turns unreadable while the call waits for the lock is refused, not replaced', async () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const { exited } = await startCorruptingHolder(sessionId)
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() =>
+      runItemAdd('question', 'Second?', { ...questionDecl, defer: true })
+    )
+  })
+
+  assert.equal(await exited, 0)
+  assert.equal(stdoutOut, '')
+  assert.match(stderrOut, /refusing to queue this deferred question/)
+  assert.equal(exitCodeIsError(), true)
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), '{not json')
+})
+
+test('runItemAdd --agent: a state file that turns unreadable while the call waits for the lock fails the call, names the unrecorded item and keeps the file', async () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const { exited } = await startCorruptingHolder(sessionId)
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"itemId":"item-parent"}')
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() =>
+      runItemAdd('question', 'Which one?', { ...questionDecl, agent: OWNER_AGENT })
+    )
+  })
+
+  assert.equal(await exited, 0)
+  assert.equal(
+    stdoutOut,
+    '{"itemId":"item-parent"}\n',
+    `the post landed, so its id is still printed (stderr: ${stderrOut})`
+  )
+  assert.equal(exitCodeIsError(), true)
+  assert.match(
+    stderrOut,
+    /itemId item-parent was posted, but it was not recorded in the local open-item ledger with its owner/
+  )
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), '{not json')
+})
+
+test('runItemDropDeferred: a state file that turns unreadable while the call waits for the lock is refused, not reported absent', async () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const { exited } = await startCorruptingHolder(sessionId)
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() => runItemDropDeferred('q1', 'answered'))
+  })
+
+  assert.equal(await exited, 0)
+  assert.equal(stdoutOut, '')
+  assert.match(stderrOut, /refusing to drop this deferred question/)
+  assert.doesNotMatch(stderrOut, /queued ids/)
+  assert.equal(exitCodeIsError(), true)
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), '{not json')
+})
+
+test('runItemAdd --agent: a state file that turns shape-invalid while the call waits for the lock fails the call, names the unrecorded item and keeps the file', async () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const { exited } = await startCorruptingHolder(sessionId, SHAPE_INVALID_STATE)
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"itemId":"item-parent"}')
+
+  let stdoutOut = ''
+  const stderrOut = captureStderr(() => {
+    stdoutOut = captureStdout(() =>
+      runItemAdd('question', 'Which one?', { ...questionDecl, agent: OWNER_AGENT })
+    )
+  })
+
+  assert.equal(await exited, 0)
+  assert.equal(stdoutOut, '{"itemId":"item-parent"}\n')
+  assert.equal(exitCodeIsError(), true)
+  assert.match(stderrOut, /itemId item-parent was posted, but it was not recorded/)
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), SHAPE_INVALID_STATE)
+})
+
+test('flush-deferred: a state file that turns shape-invalid during the post is not overwritten by the record of the posted entry', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  deferQuestion(sessionId, 'Should the retry live in the client or the caller?')
+  const stubPath = join(tmpDir, 'ai-workflow-app')
+  writeFileSync(
+    stubPath,
+    `#!/usr/bin/env bash\n` +
+      `if [ "$1" = "session" ] && [ "$2" = "list" ]; then\n` +
+      `  echo ${JSON.stringify(boardRow(sessionId, 0, { question: 0, approval: 0, comment: 0 }))}\n` +
+      `else\n` +
+      `  printf '%s' ${JSON.stringify(SHAPE_INVALID_STATE)} > ${JSON.stringify(stateFilePath(sessionId))}\n` +
+      `  echo '{"itemId":"item-during-damage"}'\n` +
+      `fi\nexit 0\n`
+  )
+  chmodSync(stubPath, 0o755)
+  process.env.AI_WORKFLOW_APP_BIN = stubPath
+
+  setRequestedExitCode(0)
+  const stderrOut = captureStderr(() => {
+    captureStdout(() => runItemFlushDeferred({ session: sessionId }))
+  })
+
+  assert.match(stderrOut, /item-during-damage/)
+  assert.equal(getRequestedExitCode(), 1)
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), SHAPE_INVALID_STATE)
+})
+
+// A string deferredIdCounter: loadState returns an object and drops the field, so a save would
+// erase it and the file would then read clean while the next --defer could reuse an issued id.
+const STRING_COUNTER_STATE =
+  '{"registered":true,"phase":"prd","openItemIds":["item-c-1"],"deferredIdCounter":"7"}'
+
+test('runItemConsume --all: a shape-invalid state file is left byte for byte unchanged and the drift is warned about', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"consumed":1,"ids":["item-c-1"]}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  writeFileSync(stateFilePath(sessionId), STRING_COUNTER_STATE)
+
+  const stderrOut = captureStderr(() => runItemConsume(undefined, true))
+
+  assert.match(stderrOut, /local open-item ledger was left unchanged/)
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), STRING_COUNTER_STATE)
+})
+
+test('runItemConsume --all: dropping a dead owner never saves over a shape-invalid state file', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"consumed":0,"ids":[]}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-lead'], null)
+  const damaged =
+    '{"registered":true,"phase":"impl","openItemIds":["item-own"],' +
+    '"ownerAgentIds":{"item-own":"aimpl-0123456789abcdef"},"deferredIdCounter":"7"}'
+  writeFileSync(stateFilePath(sessionId), damaged)
+
+  captureStderr(() => runItemConsume(undefined, true))
+
+  assert.equal(readFileSync(stateFilePath(sessionId), 'utf8'), damaged)
+})
+
+test('runItemAdd --defer and drop-deferred: a state lock that never frees refuses with nothing changed', async () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{}')
+  process.env.DASHBOARD_STATE_LOCK_WAIT_MS = '100'
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  saveState(sessionId, {
+    registered: true,
+    phase: 'impl',
+    openItemIds: [],
+    deferredQuestions: [
+      {
+        id: 'q1',
+        lede: 'First?',
+        body: '',
+        recommend: 'Yes',
+        whyMine: 'scope',
+        deferredAtPhase: 'impl',
+      },
+    ],
+    deferredIdCounter: 1,
+  })
+  const { exited, releasePath, child } = await spawnLockHolder(
+    'defer-race.child.ts',
+    sessionId,
+    true
+  )
+
+  const runBoth = () => {
+    resetExitCode()
+    let deferOut = ''
+    const deferErr = captureStderr(() => {
+      deferOut = captureStdout(() =>
+        runItemAdd('question', 'Second?', { ...questionDecl, defer: true })
+      )
+    })
+    const deferFailed = exitCodeIsError()
+    resetExitCode()
+    let dropOut = ''
+    const dropErr = captureStderr(() => {
+      dropOut = captureStdout(() => runItemDropDeferred('q1', 'answered'))
+    })
+    return { deferOut, deferErr, deferFailed, dropOut, dropErr, dropFailed: exitCodeIsError() }
+  }
+  let result: ReturnType<typeof runBoth>
+  try {
+    result = runBoth()
+  } finally {
+    // The holder keeps the lock until both calls above have finished.
+    writeFileSync(releasePath, '')
+    setTimeout(() => child.kill(), 20_000).unref()
+  }
+  const { deferOut, deferErr, deferFailed, dropOut, dropErr, dropFailed } = result
+
+  assert.equal(await exited, 0)
+  const refusal =
+    'dashboard: the session state is locked by another writer — nothing was changed; run the command again\n'
+  assert.equal(deferErr, refusal)
+  assert.equal(deferOut, '')
+  assert.equal(deferFailed, true)
+  assert.equal(dropErr, refusal)
+  assert.equal(dropOut, '')
+  assert.equal(dropFailed, true)
+  assert.equal(
+    loadState(sessionId)!.deferredQuestions?.length,
+    1,
+    'only the holder’s entry is queued, and drop-deferred did not remove it'
+  )
+})
+
+test('runItemWithdraw --all: an item posted by another agent after the hold read is not a candidate', async () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-lead'], null)
+  // The hold file is a FIFO that the watchdog holds open for writing, so the withdraw run's first
+  // read of it blocks until the poster child has posted the new item and ended the watchdog. The
+  // poster leaves a regular hold file in its place, so the run's second read cannot block. The run
+  // is a subprocess under a hard kill timeout, so whatever else goes wrong, a read that blocks ends
+  // the run at RUN_TIMEOUT_MS and fails the test rather than hanging it.
+  const RUN_TIMEOUT_MS = 20_000
+  const readyPath = join(tmpDir, 'withdraw-ready')
+  mkdirSync(dirname(holdFilePath(sessionId)), { recursive: true })
+  execFileSync('mkfifo', [holdFilePath(sessionId)])
+  // The poster and the run start only after the watchdog has opened the FIFO and created
+  // watchdogReadyPath, so the run's open of the FIFO always finds a writer.
+  const watchdogReadyPath = join(tmpDir, 'watchdog-ready')
+  const watchdog = spawn(
+    'sh',
+    [
+      '-c',
+      'exec 3<>"$1"; : > "$2"; exec sleep 60',
+      'sh',
+      holdFilePath(sessionId),
+      watchdogReadyPath,
+    ],
+    { stdio: 'ignore' }
+  )
+  let watchdogError: Error | undefined
+  watchdog.on('error', (error) => (watchdogError = error))
+  const watchdogDeadline = Date.now() + READY_DEADLINE_MS
+  while (!existsSync(watchdogReadyPath)) {
+    if (watchdogError !== undefined || Date.now() > watchdogDeadline) {
+      watchdog.kill()
+      throw new Error(
+        `the watchdog did not open the FIFO: ${watchdogError?.message ?? 'timed out'}`
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const poster = spawn(
+    process.execPath,
+    [
+      '--experimental-transform-types',
+      join(import.meta.dirname, 'snapshot-race.child.ts'),
+      sessionId,
+      holdFilePath(sessionId),
+      String(watchdog.pid),
+      readyPath,
+    ],
+    { stdio: 'inherit' }
+  )
+  const run = spawn(
+    process.execPath,
+    [
+      '--experimental-transform-types',
+      join(import.meta.dirname, 'withdraw-run.child.ts'),
+      readyPath,
+      holdFilePath(sessionId),
+    ],
+    {
+      timeout: RUN_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    }
+  )
+  let runStdout = ''
+  let runStderr = ''
+  run.stdout.on('data', (chunk: Buffer) => (runStdout += chunk.toString()))
+  run.stderr.on('data', (chunk: Buffer) => (runStderr += chunk.toString()))
+  const runEnded = new Promise<NodeJS.Signals | null>((resolve) =>
+    run.on('close', (_code, signal) => resolve(signal))
+  )
+  const posterEnded = new Promise<number | null>((resolve) => poster.on('close', resolve))
+  // A child that fails to spawn rejects this at once; every wait below races it, so the failure
+  // reaches the cleanup in the finally instead of escaping while another wait is pending.
+  const startupFailed = new Promise<never>((_resolve, reject) => {
+    for (const [name, child] of [
+      ['watchdog', watchdog],
+      ['poster', poster],
+      ['run', run],
+    ] as const) {
+      child.on('error', (error) =>
+        reject(new Error(`the ${name} child failed to start: ${error.message}`))
+      )
+    }
+  })
+
+  startupFailed.catch(() => undefined)
+
+  try {
+    assert.equal(
+      await Promise.race([runEnded, startupFailed]),
+      null,
+      'the withdraw run blocked on a hold file and was killed'
+    )
+    assert.equal(
+      await Promise.race([posterEnded, startupFailed]),
+      0,
+      'the poster child did not post (its stderr is above): the run did not signal readiness in time'
+    )
+  } finally {
+    watchdog.kill()
+    poster.kill()
+    if (run.pid !== undefined && run.exitCode === null && run.signalCode === null) {
+      run.kill('SIGKILL')
+      await runEnded
+    }
+  }
+  assert.equal(runStdout, 'succeeded')
+  assert.deepEqual(readCalls(tmpDir), ['item withdraw --item item-lead'])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-own', 'item-new'])
+  assert.equal(
+    runStderr,
+    'dashboard: withdraw --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item withdraw --item "<id>"`\n'
+  )
+})
+
+test('runItemWithdraw --all: a hold file still pending keeps the call off the board-wide path', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  saveState(sessionId, { registered: true, phase: 'impl', openItemIds: ['item-lead'] })
+  mkdirSync(dirname(holdFilePath(sessionId)), { recursive: true })
+  writeFileSync(holdFilePath(sessionId), 'pending node-1\n')
+
+  const succeeded = runItemWithdraw(undefined, true)
+
+  assert.equal(succeeded, true)
+  assert.deepEqual(readCalls(tmpDir), ['item withdraw --item item-lead'])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, [])
+})
+
+test('runItemConsume --all: a hold file still pending keeps the call off the board-wide path', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeRefusingStub(tmpDir, {})
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  saveState(sessionId, { registered: true, phase: 'impl', openItemIds: ['item-lead'] })
+  mkdirSync(dirname(holdFilePath(sessionId)), { recursive: true })
+  writeFileSync(holdFilePath(sessionId), 'pending node-1\n')
+
+  captureStderr(() => runItemConsume(undefined, true))
+
+  assert.deepEqual(readCalls(tmpDir), [`consume --session ${sessionId} --item item-lead`])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, [])
+})
+
+test('runItemWithdraw --all: an item recorded while the board-wide call runs stays in the ledger', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  const stub = join(tmpDir, 'ai-workflow-app')
+  writeFileSync(
+    stub,
+    `#!/usr/bin/env bash\necho "$@" >> ${JSON.stringify(join(tmpDir, 'calls.log'))}\n` +
+      `node --experimental-transform-types ${JSON.stringify(join(import.meta.dirname, 'late-post.child.ts'))} ${JSON.stringify(sessionId)}\necho '{}'\n`
+  )
+  chmodSync(stub, 0o755)
+  process.env.AI_WORKFLOW_APP_BIN = stub
+  registerRootNode(sessionId)
+  saveState(sessionId, { registered: true, phase: 'impl', openItemIds: ['item-lead'] })
+
+  const succeeded = runItemWithdraw(undefined, true)
+
+  assert.equal(succeeded, true)
+  assert.deepEqual(readCalls(tmpDir), [`item withdraw --session ${sessionId} --all`])
+  const state = loadState(sessionId)!
+  assert.deepEqual(state.openItemIds, ['item-late'])
+  assert.deepEqual(state.ownerAgentIds, { 'item-late': 'aother-0123456789abcdef' })
+})
+
+test('runItemWithdraw --item: withdraws another agent’s item and drops its owner', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{}')
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId)
+
+  runItemWithdraw('item-own', false)
+
+  assert.deepEqual(readCalls(tmpDir), ['item withdraw --item item-own'])
+  assert.deepEqual(loadState(sessionId)!.openItemIds, ['item-lead'])
+  assert.equal(loadState(sessionId)!.ownerAgentIds, undefined)
 })
 
 test('flush-deferred names the failed entry, its references and a recovery that keeps the question', () => {

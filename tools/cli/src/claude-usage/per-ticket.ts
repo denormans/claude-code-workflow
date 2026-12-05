@@ -111,12 +111,20 @@ const responseTokens = (response: UsageResponse): number =>
   response.cacheCreationInputTokens +
   response.cacheReadInputTokens
 
+// What a session count counts. An in-process teammate shares its lead's session id but is a
+// separate agent, the same as a pane teammate with a session of its own, so it counts once on its
+// own rather than folding into its lead.
+const producerKey = (response: UsageResponse): string =>
+  `${response.rawSessionId ?? ''}\0${response.inProcessAgentId ?? ''}`
+
 const buildTicketRows = (responses: UsageResponse[]): TicketRow[] => {
   const tickets = new Map<string, TicketRow>()
   const sessionsSeen = new Map<string, Set<string>>()
 
   for (const response of responses) {
-    if (response.ticket === undefined) continue
+    if (response.ticket === undefined) {
+      continue
+    }
     const tokens = responseTokens(response)
     const existing = tickets.get(response.ticket) ?? emptyTicketRow(response.ticket)
     const role = response.role ?? 'solo'
@@ -125,7 +133,9 @@ const buildTicketRows = (responses: UsageResponse[]): TicketRow[] => {
     existing.totalTokens += tokens
     existing.cacheReadTokens += response.cacheReadInputTokens
     existing.tokensByRole[role] = (existing.tokensByRole[role] ?? 0) + tokens
-    if (TEAMMATE_ROLES.has(role)) existing.teammateTokens += tokens
+    if (TEAMMATE_ROLES.has(role)) {
+      existing.teammateTokens += tokens
+    }
 
     if (response.ownTranscript) {
       const byModel = (existing.tokensByRoleModel[role] ??= {})
@@ -138,15 +148,20 @@ const buildTicketRows = (responses: UsageResponse[]): TicketRow[] => {
 
     tickets.set(response.ticket, existing)
 
-    // rawSessionId is only absent when mergeDuplicate dropped attribution for a session disagreement
-    // (see UsageResponse in main.ts) -- but that always leaves `ticket` undefined too, so the
-    // `continue` above already excludes every response this branch would otherwise need to guard.
+    // rawSessionId is only absent when mergeDuplicate dropped attribution because two copies
+    // disagreed on the session or on the in-process agent (see UsageResponse in main.ts) -- but
+    // that always leaves `ticket` undefined too, so the `continue` above already excludes every
+    // response this branch would otherwise need to guard.
     const seen = sessionsSeen.get(response.ticket) ?? new Set<string>()
-    if (response.rawSessionId !== undefined) seen.add(response.rawSessionId)
+    if (response.rawSessionId !== undefined) {
+      seen.add(producerKey(response))
+    }
     sessionsSeen.set(response.ticket, seen)
   }
 
-  for (const [ticket, row] of tickets) row.sessions = sessionsSeen.get(ticket)?.size ?? 0
+  for (const [ticket, row] of tickets) {
+    row.sessions = sessionsSeen.get(ticket)?.size ?? 0
+  }
 
   return Array.from(tickets.values()).sort((left, right) => right.totalTokens - left.totalTokens)
 }
@@ -237,10 +252,14 @@ const buildDayRoleRows = (responses: UsageResponse[]): DayRoleRow[] => {
     // session id can't be attributed to either candidate's count without picking a winner, so it's
     // simply not counted as a distinct session.
     const seen = sessionsSeen.get(key) ?? new Set<string>()
-    if (response.rawSessionId !== undefined) seen.add(response.rawSessionId)
+    if (response.rawSessionId !== undefined) {
+      seen.add(producerKey(response))
+    }
     sessionsSeen.set(key, seen)
   }
-  for (const [key, row] of rows) row.sessions = sessionsSeen.get(key)?.size ?? 0
+  for (const [key, row] of rows) {
+    row.sessions = sessionsSeen.get(key)?.size ?? 0
+  }
   return Array.from(rows.values()).sort(
     (left, right) => left.date.localeCompare(right.date) || left.role.localeCompare(right.role)
   )
@@ -266,12 +285,18 @@ const buildCoverage = (responses: UsageResponse[]): Coverage => {
     // disagreeing candidate's count without picking a winner, so it's excluded from `sessions` too --
     // its tokens still land in totalTokens above and, since it never gets a ticket, in "Unattributed"
     // below.
-    if (response.rawSessionId !== undefined) sessions.add(response.rawSessionId)
+    if (response.rawSessionId !== undefined) {
+      sessions.add(producerKey(response))
+    }
     if (response.ticket === undefined) {
-      if (response.recordedNonTicket === true) tokensRecordedNonTicket += tokens
+      if (response.recordedNonTicket === true) {
+        tokensRecordedNonTicket += tokens
+      }
       continue
     }
-    if (response.rawSessionId !== undefined) sessionsWithTicket.add(response.rawSessionId)
+    if (response.rawSessionId !== undefined) {
+      sessionsWithTicket.add(producerKey(response))
+    }
     tokensWithTicket += tokens
     if (response.ticketSource !== undefined) {
       tokensBySource[response.ticketSource] = tokensBySource[response.ticketSource] + tokens
@@ -306,9 +331,13 @@ const mean = (sorted: number[]): number =>
 // Standard median on an ascending array: the middle value, or the average of the two middle values
 // for an even count. Returns 0 for an empty set rather than NaN, so an empty report formats.
 const median = (sorted: number[]): number => {
-  if (sorted.length === 0) return 0
+  if (sorted.length === 0) {
+    return 0
+  }
   const middle = Math.floor(sorted.length / 2)
-  if (sorted.length % 2 === 1) return sorted[middle]
+  if (sorted.length % 2 === 1) {
+    return sorted[middle]
+  }
   return (sorted[middle - 1] + sorted[middle]) / 2
 }
 
@@ -396,9 +425,13 @@ const formatTicketsTable = (tickets: TicketRow[]): string => {
 // would misreport a ticket that does have implementer activity as having none.
 const implementerModels = (row: TicketRow): string => {
   const roleTotal = row.tokensByRole.implementer ?? 0
-  if (roleTotal === 0) return '—'
+  if (roleTotal === 0) {
+    return '—'
+  }
   const byModel = row.tokensByRoleModel.implementer
-  if (byModel === undefined || Object.keys(byModel).length === 0) return '(none own-transcript)'
+  if (byModel === undefined || Object.keys(byModel).length === 0) {
+    return '(none own-transcript)'
+  }
   const splitTotal = Object.values(byModel).reduce((total, value) => total + value, 0)
   const modelList = Object.entries(byModel)
     .sort(([, left], [, right]) => right - left)

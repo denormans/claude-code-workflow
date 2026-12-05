@@ -1,4 +1,7 @@
-import { test, expect, mock } from 'claude-code/testing'
+import type { ToolCallResult } from 'claude-code'
+import { test, expect, mock, type TestBody } from 'claude-code/testing'
+
+declare const setTimeout: (handler: (value: unknown) => void, ms: number) => unknown
 
 // A test hook answering a `$` call returns `{ value }`, though the typings name the bare result.
 const answer = <T>(value: T) => ({ value }) as never
@@ -765,4 +768,830 @@ test('a rejected turn-start clear neither fails the turn nor goes unhandled', as
   await new Promise((resolve) => setTimeout(resolve, 10))
 
   expect(clears).toBe(3)
+})
+
+const TICK_MS = 60_000
+
+const mateAgent = (status: string, kind = 'in_process_teammate') => ({
+  id: 'amate-1',
+  name: 'mate',
+  kind,
+  status,
+  type: 'workflow:implementer',
+  teammateId: 'mate@session-x',
+})
+
+interface SyncedMember {
+  status: string
+  failedSeqs?: number[]
+  shutdownRequested?: boolean
+}
+
+interface Sync {
+  members: SyncedMember[]
+  seq: number
+  shutdownRequested: string[]
+  shutdownWithdrawn: string[]
+}
+
+// Wires the handlers every team test needs: the session, a `process.run` that records each
+// `teammates-sync` call's stdin (and a marker in `order`), and an `agent.list` over `agents`.
+// `control` steers what the stubbed CLI does: the session id the mod reads, the exit code a sync
+// answers with, and whether a sync waits (in `held`) until the test releases it. The next
+// `holdNextLists` `agent.list` answers wait, in `heldLists`, in the same way, and answer with the
+// list as it was when asked.
+const wireTeam = (on: Parameters<TestBody>[1], agents: object[]) => {
+  const syncs: Sync[] = []
+  const order: string[] = []
+  const control = {
+    session: 'sess-1',
+    exitCode: 0,
+    hold: false,
+    held: [] as (() => void)[],
+    holdNextLists: 0,
+    heldLists: [] as (() => void)[],
+    toolResult: { result: 'ok' } as ToolCallResult,
+    holdTool: false,
+    heldTools: [] as (() => void)[],
+  }
+  const sessions: string[] = []
+  let checks = 0
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.id', () => answer(control.session))
+  on('agent.list', async () => {
+    const listed = [...agents]
+    if (control.holdNextLists > 0) {
+      control.holdNextLists -= 1
+      await new Promise<void>((resolve) => control.heldLists.push(resolve))
+    }
+
+    return answer(listed)
+  })
+  on('process.run', async ($, e) => {
+    if (e.argv[2] === 'teammates-sync') {
+      order.push('sync')
+      syncs.push(JSON.parse(String(e.init?.stdin)))
+      sessions.push(String(e.argv[4]))
+      if (control.hold) {
+        await new Promise<void>((resolve) => control.held.push(resolve))
+      }
+
+      return answer({ exitCode: control.exitCode, stdout: '', stderr: '' })
+    }
+
+    if (e.argv[1] === 'check') {
+      checks += 1
+    }
+
+    return answer({ exitCode: 0, stdout: '', stderr: '' })
+  })
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', async () => {
+    order.push('tool')
+    if (control.holdTool) {
+      await new Promise<void>((resolve) => control.heldTools.push(resolve))
+    }
+
+    return control.toolResult
+  })
+  return { syncs, order, sessions, control, checks: () => checks }
+}
+
+const flushSyncs = () => new Promise((resolve) => setTimeout(resolve, 10))
+
+const teammateTurnComplete = (reason: 'answer' | 'error') => ({
+  reason,
+  answer: '',
+  durationMs: 0,
+  isAborted: false,
+  turnId: 'tm',
+  agentId: 'amate-1',
+})
+
+test('a teammate’s turn start does not hold back the check', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await $.turn.complete({
+    reason: 'answer',
+    answer: '',
+    durationMs: 0,
+    isAborted: false,
+    turnId: 't1',
+  })
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await clock.advance(CHECK_MS)
+
+  expect(team.checks()).toBe(1)
+})
+
+test('a teammate’s turn start syncs it running', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+
+  expect(team.syncs.length).toBe(1)
+  expect(team.syncs[0]?.members[0]?.status).toBe('running')
+})
+
+test('a teammate’s turn end syncs it idle while the list still says running, and failed on an error', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('running')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.complete(teammateTurnComplete('answer'))
+  await $.turn.start({ text: 'go', turnId: 't3', agentId: 'amate-1' })
+  await flushSyncs()
+  await $.turn.complete(teammateTurnComplete('error'))
+
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual(['idle', 'running', 'failed'])
+})
+
+test('the lead’s SendMessage syncs the addressed teammate running before the call returns', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-1', to: 'mate', message: 'go' })
+  team.order.push('returned')
+
+  expect(team.order).toEqual(['tool', 'sync', 'returned'])
+  expect(team.syncs[0]?.members[0]?.status).toBe('running')
+})
+
+test('a shutdown request marks the teammate’s departure planned', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.tool.call({
+    tool: 'SendMessage',
+    tool_use_id: 'tu-2',
+    to: 'mate',
+    message: { type: 'shutdown_request' },
+  })
+
+  expect(team.syncs[0]?.members[0]?.shutdownRequested).toBe(true)
+})
+
+test('a sync’s seq is taken when its event fires, not when its list read returns', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.holdNextLists = 1
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await $.turn.complete(teammateTurnComplete('answer'))
+  team.control.heldLists[0]?.()
+  await flushSyncs()
+
+  const seqOf = (status: string) => team.syncs.find((s) => s.members[0]?.status === status)?.seq
+  expect(team.syncs.length).toBe(2)
+  expect(seqOf('idle')).toBeGreaterThan(seqOf('running') ?? Number.POSITIVE_INFINITY)
+})
+
+test('a team equal to the last saved one is still sent while another sync is running', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.complete(teammateTurnComplete('answer'))
+  team.control.hold = true
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  const ended = $.turn.complete(teammateTurnComplete('answer'))
+  await flushSyncs()
+  team.control.hold = false
+  for (const release of team.control.held) {
+    release()
+  }
+
+  await ended
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual(['idle', 'running', 'idle'])
+})
+
+test('a sync whose list read is still pending keeps a later equal team from being skipped', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.complete(teammateTurnComplete('answer'))
+  team.control.holdNextLists = 1
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await $.turn.complete(teammateTurnComplete('answer'))
+  team.control.heldLists[0]?.()
+  await flushSyncs()
+
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual(['idle', 'idle', 'running'])
+  expect(team.syncs[1]!.seq).toBeGreaterThan(team.syncs[2]!.seq)
+})
+
+test('a saved failure is not sent again when the lead messages the teammate', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.complete(teammateTurnComplete('error'))
+  await $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-4', to: 'mate', message: 'go' })
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual(['failed', 'running', 'failed'])
+  expect(team.syncs.map((s) => s.members[0]?.failedSeqs?.length)).toEqual([1, undefined, undefined])
+})
+
+test('an unsaved failure survives the lead messaging the teammate', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.exitCode = 3
+  await $.turn.complete(teammateTurnComplete('error'))
+  team.control.exitCode = 0
+  await $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-5', to: 'mate', message: 'go' })
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual(['failed', 'running', 'failed'])
+  const [token] = team.syncs[0]?.members[0]?.failedSeqs ?? []
+  expect(token).toEqual(expect.any(Number))
+  expect(team.syncs.map((s) => s.members[0]?.failedSeqs)).toEqual([[token], [token], undefined])
+})
+
+test('a failed teammate stays failed in later syncs until its next turn', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.exitCode = 3
+  await $.turn.complete(teammateTurnComplete('error'))
+  team.control.exitCode = 0
+  await clock.advance(TICK_MS)
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  await $.turn.complete(teammateTurnComplete('answer'))
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual([
+    'failed',
+    'failed',
+    'running',
+    'idle',
+  ])
+})
+
+test('a shutdown request is sent by agent id until a saved sync no longer lists the teammate', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents = [mateAgent('idle')]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.exitCode = 3
+  await $.tool.call({
+    tool: 'SendMessage',
+    tool_use_id: 'tu-3',
+    to: 'mate',
+    message: { type: 'shutdown_request' },
+  })
+  team.control.exitCode = 0
+  agents.splice(0)
+  await clock.advance(TICK_MS)
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.map((s) => s.shutdownRequested)).toEqual([['amate-1'], ['amate-1'], []])
+})
+
+test('a shutdown request does not mark a teammate spawned later under the same name', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const previous = { ...mateAgent('idle'), name: 'impl-a' }
+  const replacement = {
+    ...mateAgent('idle'),
+    id: 'amate-2',
+    name: 'impl-a',
+    teammateId: 'impl-a@session-x',
+  }
+  const agents = [previous]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.tool.call({
+    tool: 'SendMessage',
+    tool_use_id: 'tu-6',
+    to: 'impl-a',
+    message: { type: 'shutdown_request' },
+  })
+  agents[0] = replacement
+  await $.tool.call({
+    tool: 'Agent',
+    tool_use_id: 'tu-7',
+    name: 'impl-a',
+    description: 'respawn',
+    prompt: 'respawn',
+  })
+
+  expect(team.syncs[0]?.members[0]?.shutdownRequested).toBe(true)
+  expect(team.syncs[1]?.members.map((m) => m.shutdownRequested)).toEqual([undefined])
+})
+
+test('a lead message that is refused applies no running mark to the teammate', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('waiting')])
+  team.control.toolResult = { result: 'failed', isError: true }
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-13', to: 'mate', message: 'go' })
+
+  expect(team.syncs).toHaveLength(1)
+  expect(team.syncs[0]?.members[0]?.status).toBe('idle')
+})
+
+// A lead SendMessage to `mate` is held while the teammate's turn starts and then ends, and the list
+// the call's sync reads still shows the teammate running. Returns the team, whose `syncs` end with
+// the call's.
+const messageDuringTurn = async (
+  $: Parameters<TestBody>[0],
+  on: Parameters<TestBody>[1],
+  reason: 'answer' | 'error'
+) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('running')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.holdTool = true
+  const call = $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-14', to: 'mate', message: 'go' })
+  await flushSyncs()
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  team.control.exitCode = reason === 'error' ? 3 : 0
+  await $.turn.complete(teammateTurnComplete(reason))
+  team.control.exitCode = 0
+  team.control.holdTool = false
+  team.control.heldTools[0]?.()
+  await call
+  await flushSyncs()
+  return team
+}
+
+test('a lead message whose teammate finished its turn during the call does not mark it running', async ($, on) => {
+  const team = await messageDuringTurn($, on, 'answer')
+
+  expect(team.syncs.at(-1)?.members[0]?.status).toBe('idle')
+})
+
+test('a lead message whose teammate failed its turn during the call reports it failed with its unsaved token', async ($, on) => {
+  const team = await messageDuringTurn($, on, 'error')
+
+  const last = team.syncs.at(-1)?.members[0]
+  expect(last?.status).toBe('failed')
+  expect(last?.failedSeqs).toEqual([expect.any(Number)])
+})
+
+test('a lead message still marks the teammate running when only a turn that began before the call ended during it', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('waiting')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.start({ text: 'one', turnId: 't1', agentId: 'amate-1' })
+  await flushSyncs()
+  team.control.holdTool = true
+  const call = $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-16', to: 'mate', message: 'go' })
+  await flushSyncs()
+  await $.turn.complete(teammateTurnComplete('answer'))
+  team.control.holdTool = false
+  team.control.heldTools[0]?.()
+  await call
+  await flushSyncs()
+
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual(['running', 'idle', 'running'])
+})
+
+const spawned = { ...mateAgent('idle'), id: 'amate-2', name: 'x', teammateId: 'x@session-x' }
+const spawnedTurnComplete = (reason: 'answer' | 'error') => ({
+  ...teammateTurnComplete(reason),
+  agentId: 'amate-2',
+})
+
+test('an older sync whose list lacks a teammate spawned since keeps the spawned teammate’s turn record', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const agents: object[] = []
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.holdNextLists = 1
+  await $.turn.start({ text: 'go', turnId: 't1', agentId: 'amate-1' })
+  await flushSyncs()
+  team.control.holdTool = true
+  const call = $.tool.call({
+    tool: 'Agent',
+    tool_use_id: 'tu-17',
+    name: 'x',
+    description: 'spawn',
+    prompt: 'spawn',
+  })
+  await flushSyncs()
+  agents.push({ ...spawned, status: 'running' })
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-2' })
+  await flushSyncs()
+  await $.turn.complete(spawnedTurnComplete('answer'))
+  team.control.heldLists[0]?.()
+  await flushSyncs()
+  team.control.holdTool = false
+  team.control.heldTools[0]?.()
+  await call
+  await flushSyncs()
+
+  expect(team.syncs.map((s) => s.members.map((m) => m.status))).toEqual([['running'], ['idle'], []])
+})
+
+test('an older sync whose list lacks a teammate keeps a failure token added after the sync began', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents: object[] = []
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.holdNextLists = 1
+  await $.turn.start({ text: 'go', turnId: 't1', agentId: 'amate-1' })
+  await flushSyncs()
+  agents.push(spawned)
+  team.control.exitCode = 3
+  await $.turn.complete(spawnedTurnComplete('error'))
+  team.control.exitCode = 0
+  team.control.heldLists[0]?.()
+  await flushSyncs()
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.map((s) => s.members.map((m) => m.status))).toEqual([
+    ['failed'],
+    [],
+    ['failed'],
+  ])
+  expect(team.syncs.at(-1)?.members[0]?.failedSeqs).toEqual([expect.any(Number)])
+})
+
+test('a teammate that left before a sync began is pruned, with its tokens', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents: object[] = [spawned]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.exitCode = 3
+  await $.turn.complete(spawnedTurnComplete('error'))
+  team.control.exitCode = 0
+  agents.length = 0
+  await clock.advance(TICK_MS)
+  agents.push(spawned)
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.map((s) => s.members.map((m) => m.status))).toEqual([['failed'], [], ['idle']])
+  expect(team.syncs.at(-1)?.members[0]?.failedSeqs).toBeUndefined()
+})
+
+test('a lead message to an idle teammate with no turn during the call marks it running', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('waiting')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-15', to: 'mate', message: 'go' })
+
+  expect(team.syncs.at(-1)?.members[0]?.status).toBe('running')
+})
+
+test('a shutdown request the call did not carry out leaves the teammate unmarked', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  team.control.toolResult = { result: 'failed', isError: true }
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.tool.call({
+    tool: 'SendMessage',
+    tool_use_id: 'tu-8',
+    to: 'mate',
+    message: { type: 'shutdown_request' },
+  })
+
+  expect(team.syncs[0]?.members[0]?.shutdownRequested).toBeUndefined()
+  expect(team.syncs[0]?.shutdownRequested).toEqual([])
+})
+
+test('a shutdown call that fails after a sync saved its mark withdraws the mark for the CLI too', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.holdTool = true
+  const call = $.tool.call({
+    tool: 'SendMessage',
+    tool_use_id: 'tu-12',
+    to: 'mate',
+    message: { type: 'shutdown_request' },
+  })
+  await flushSyncs()
+  await clock.advance(TICK_MS)
+  team.control.toolResult = { result: 'failed', isError: true }
+  team.control.holdTool = false
+  team.control.heldTools[0]?.()
+  await call
+
+  expect(team.syncs[0]?.shutdownRequested).toEqual(['amate-1'])
+  expect(team.syncs.at(-1)?.shutdownRequested).toEqual([])
+  expect(team.syncs.at(-1)?.shutdownWithdrawn).toEqual(['amate-1'])
+})
+
+test('a teammate rejecting a shutdown request withdraws its mark until a sync is saved', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents = [mateAgent('idle')]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.tool.call({
+    tool: 'SendMessage',
+    tool_use_id: 'tu-9',
+    to: 'mate',
+    message: { type: 'shutdown_request' },
+  })
+  await $.tool.call({
+    tool: 'SendMessage',
+    tool_use_id: 'tu-10',
+    to: 'team-lead',
+    message: { type: 'shutdown_response', request_id: 'req-1', approve: false },
+    agentId: 'amate-1',
+  })
+  await flushSyncs()
+  agents[0] = mateAgent('running')
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs[0]?.members[0]?.shutdownRequested).toBe(true)
+  expect(team.syncs[1]?.members[0]?.shutdownRequested).toBeUndefined()
+  expect(team.syncs.map((s) => [s.shutdownRequested, s.shutdownWithdrawn])).toEqual([
+    [['amate-1'], []],
+    [[], ['amate-1']],
+    [[], []],
+  ])
+})
+
+const teammateRejection = {
+  tool: 'SendMessage' as const,
+  tool_use_id: 'tu-rej',
+  to: 'team-lead',
+  message: { type: 'shutdown_response' as const, request_id: 'req-1', approve: false },
+  agentId: 'amate-1',
+}
+
+test('a saved sync keeps a withdrawal that was set again after the sync read it', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents = [mateAgent('idle')]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.hold = true
+  await $.tool.call(teammateRejection)
+  await flushSyncs()
+  team.control.hold = false
+  team.control.exitCode = 3
+  await $.tool.call(teammateRejection)
+  await flushSyncs()
+  team.control.exitCode = 0
+  team.control.held[0]?.()
+  await flushSyncs()
+  agents[0] = mateAgent('running')
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.at(-1)?.shutdownWithdrawn).toEqual(['amate-1'])
+})
+
+test('a saved sync does not mark a failure it did not carry as reported', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.hold = true
+  const firstFailure = $.turn.complete(teammateTurnComplete('error'))
+  await flushSyncs()
+  team.control.hold = false
+  team.control.exitCode = 3
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  await $.turn.complete(teammateTurnComplete('error'))
+  team.control.exitCode = 0
+  team.control.held[0]?.()
+  await firstFailure
+  await $.tool.call({ tool: 'SendMessage', tool_use_id: 'tu-11', to: 'mate', message: 'go' })
+  await clock.advance(TICK_MS)
+
+  const carried = team.syncs.map((s) => s.members[0]?.failedSeqs)
+  const [first] = carried[0] ?? []
+  const second = carried[2]?.[1]
+  expect(carried).toEqual([[first], [first], [first, second], [second], undefined])
+  expect(first).toEqual(expect.any(Number))
+  expect(second).toEqual(expect.any(Number))
+  expect(team.syncs.at(-1)?.members[0]?.status).toBe('failed')
+})
+
+test('each failed turn carries its own token, so a second failure is a new one', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.complete(teammateTurnComplete('error'))
+  team.control.exitCode = 3
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  await $.turn.complete(teammateTurnComplete('error'))
+
+  const first = team.syncs[0]?.members[0]?.failedSeqs
+  const second = team.syncs[2]?.members[0]?.failedSeqs
+  expect(first).toEqual([expect.any(Number)])
+  expect(second).toEqual([expect.any(Number)])
+  expect(second).not.toEqual(first)
+})
+
+test('a saved failure is not sent again in the syncs that follow', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents = [
+    mateAgent('idle'),
+    { ...mateAgent('idle'), id: 'amate-2', name: 'other', teammateId: 'other@session-x' },
+  ]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.complete(teammateTurnComplete('error'))
+  agents[1] = { ...agents[1]!, status: 'running' }
+  await clock.advance(TICK_MS)
+
+  const mates = team.syncs.map((s) => s.members.find((m) => m.status === 'failed'))
+  expect(mates).toHaveLength(2)
+  expect(mates[0]?.failedSeqs).toEqual([expect.any(Number)])
+  expect(mates[1]?.failedSeqs).toBeUndefined()
+})
+
+test('an unsaved failure is still carried when the teammate’s next turn starts', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('idle')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.exitCode = 3
+  await $.turn.complete(teammateTurnComplete('error'))
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+
+  expect(team.syncs).toHaveLength(2)
+  expect(team.syncs[1]?.members[0]?.status).toBe('running')
+  expect(team.syncs[1]?.members[0]?.failedSeqs).toEqual(team.syncs[0]?.members[0]?.failedSeqs)
+  expect(team.syncs[1]?.members[0]?.failedSeqs).toEqual([expect.any(Number)])
+})
+
+test('a finished teammate is never synced running from a list that has not caught up', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const agents = [
+    mateAgent('running'),
+    { ...mateAgent('idle'), id: 'amate-2', name: 'other', teammateId: 'other@session-x' },
+  ]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.hold = true
+  void $.turn.complete(teammateTurnComplete('answer'))
+  await flushSyncs()
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-2' })
+  await flushSyncs()
+
+  expect(team.syncs).toHaveLength(2)
+  expect(team.syncs[1]?.members.map((m) => m.status)).toEqual(['idle', 'running'])
+})
+
+test('a tick sends only a changed team', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents = [mateAgent('idle')]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+  await clock.advance(TICK_MS)
+  agents[0] = mateAgent('running')
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.map((s) => s.members[0]?.status)).toEqual(['idle', 'running'])
+})
+
+test('an ordinary subagent’s turn start sends one empty team, the first send, and nothing after', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('running', 'local_agent')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.start({ text: 'sub', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  await $.turn.start({ text: 'sub', turnId: 't3', agentId: 'amate-1' })
+  await flushSyncs()
+
+  expect(team.syncs).toEqual([
+    { members: [], seq: expect.any(Number), shutdownRequested: [], shutdownWithdrawn: [] },
+  ])
+})
+
+test('a sync the CLI did not save leaves the same team to be sent again', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('running')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.exitCode = 3
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  team.control.exitCode = 0
+  await clock.advance(TICK_MS)
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.length).toBe(2)
+  expect(team.syncs[1]).toEqual({
+    members: team.syncs[0]?.members,
+    seq: expect.any(Number),
+    shutdownRequested: [],
+    shutdownWithdrawn: [],
+  })
+})
+
+test('two syncs that finish out of order leave the newer team as the last one sent', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const agents = [
+    mateAgent('idle'),
+    { ...mateAgent('idle'), id: 'amate-2', name: 'other', teammateId: 'other@session-x' },
+  ]
+  const team = wireTeam(on, agents)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  team.control.hold = true
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  await $.turn.start({ text: 'go', turnId: 't3', agentId: 'amate-2' })
+  await flushSyncs()
+  team.control.hold = false
+  expect(team.control.held.length).toBe(2)
+  team.control.held[1]?.()
+  await flushSyncs()
+  team.control.held[0]?.()
+  await flushSyncs()
+
+  agents[0] = mateAgent('idle')
+  agents[1] = { ...agents[1]!, status: 'running' }
+  await clock.advance(TICK_MS)
+  expect(team.syncs.length).toBe(2)
+
+  agents[0] = mateAgent('running')
+  agents[1] = { ...agents[1]!, status: 'idle' }
+  await clock.advance(TICK_MS)
+  expect(team.syncs.length).toBe(3)
+})
+
+test('a session switch sends the same team again', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const team = wireTeam(on, [mateAgent('running')])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.start({ text: 'go', turnId: 't2', agentId: 'amate-1' })
+  await flushSyncs()
+  await clock.advance(TICK_MS)
+  expect(team.syncs.length).toBe(1)
+
+  team.control.session = 'sess-2'
+  await clock.advance(TICK_MS)
+
+  expect(team.syncs.length).toBe(2)
+  expect(team.sessions).toEqual(['sess-1', 'sess-2'])
 })

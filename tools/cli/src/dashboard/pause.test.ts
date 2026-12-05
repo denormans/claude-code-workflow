@@ -84,6 +84,18 @@ test('resume clears the mark and beats the node instead of calling session resum
   assert.ok(!calls.some((c) => c.startsWith('session resume')), 'never calls session resume')
 })
 
+test('resume with an empty registry reaches a paused root that only the board holds', () => {
+  rawId = `pause-session-board-only-${Math.floor(Math.random() * 1e9)}`
+  process.env.CLAUDE_CODE_SESSION_ID = rawId
+  process.env.AI_WORKFLOW_APP_BIN = writeBoardStub('paused', 0)
+
+  runResume()
+
+  const calls = readCalls()
+  assert.ok(calls.includes('session heartbeat --id leaf-1'), 'resume beats the paused root')
+  assert.equal(getRequestedExitCode(), 0, 'resolving the paused root is not a refusal')
+})
+
 test('a pause the board refuses leaves the leaf unmarked and fails loudly', () => {
   process.env.AI_WORKFLOW_APP_BIN = writeBoardStub('paused', 1)
 
@@ -108,8 +120,9 @@ test('pause with no board is a silent no-op', () => {
 
 const leaf = () => loadRegistry(rawId).find((n) => n.internalId === 'leaf-1')!
 
-// Records argv, answers `session list` with this test's leaf in `lifecycle`, and exits
-// `exitCode` on every call that is not `session list`.
+// Records argv, refuses a `--lifecycle` outside active|ended|closed with exit 2 and no stdout as
+// the real CLI does (ai-review-tool `sessionListCommand`), answers `session list` with this test's
+// leaf in `lifecycle`, and exits `exitCode` on every call that is not `session list`.
 const writeBoardStub = (lifecycle: string, exitCode: number): string => {
   const path = join(tmpDir, 'ai-workflow-app')
   const rows = JSON.stringify([
@@ -128,6 +141,13 @@ const writeBoardStub = (lifecycle: string, exitCode: number): string => {
     [
       '#!/usr/bin/env bash',
       `echo "$@" >> ${JSON.stringify(join(tmpDir, 'calls.log'))}`,
+      'prev=""',
+      'for arg in "$@"; do',
+      '  if [ "$prev" = "--lifecycle" ] && [ "$arg" != active ] && [ "$arg" != ended ] && [ "$arg" != closed ]; then',
+      '    echo "Expected \\"$arg\\" to be one of (active|ended|closed)" >&2; exit 2',
+      '  fi',
+      '  prev="$arg"',
+      'done',
       'if [ "$1 $2" = "session list" ]; then',
       `  printf '%s\\n' ${JSON.stringify(rows)}`,
       '  exit 0',

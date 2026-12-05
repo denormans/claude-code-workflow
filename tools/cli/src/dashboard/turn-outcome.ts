@@ -4,7 +4,13 @@ import { parseBoardNodes, type BoardNode } from './board-nodes.ts'
 import { ensureSessionConversationNode } from './item.ts'
 import { loadRegistry, registryLeaves } from './registry.ts'
 import { tryResolveRawSessionId } from './session-id.ts'
-import { teammateTurnEnded, teammateTurnStarted, forgetLeadStopTasks } from './teammate-turns.ts'
+import {
+  forgetLeadStopTasks,
+  leadTurnFailed,
+  leadTurnFinished,
+  teammateTurnEnded,
+  teammateTurnStarted,
+} from './teammate-turns.ts'
 import { resolveTeammateIdentity } from './lead.ts'
 import { atomicWrite, sessionGlobalScope, storePath } from '../workflow-store/store.ts'
 import { getRequestedExitCode, setRequestedExitCode } from '../runtime-exit-code.ts'
@@ -19,7 +25,10 @@ const CONVERSATION_FALLBACK_TEXT = 'Conversation'
  * StopFailure hook's JSON. A session with no leaf opens its conversation root first when it is
  * interactive, is not a teammate, and the board holds no node of any lifecycle for it; a teammate
  * instead leaves its lead's busy list. A failure is reported on stderr and never changes the exit
- * code: a failed record must never fail the turn's end.
+ * code: a failed record must never fail the turn's end. A lead's `finished` outcome is withheld
+ * while one of its teammates is busy (teammate-turns.ts, leadTurnFinished), and its `failed`
+ * outcome is marked so no teammate re-record can clear or replace it (leadTurnFailed). Both hold
+ * also when the process table cannot be read and the session is not known to be a lead.
  */
 export const runTurnEnd = (
   session: string | undefined,
@@ -98,12 +107,28 @@ const recordTurnEnd = (
     leaves = ownLeaves(rawId)
   }
 
-  const messageArgs = message === undefined ? [] : flagValueArgs('--message', message)
-  for (const id of leaves) {
-    invokeDashboardBin(bin, ['session', 'turn', '--id', id, '--outcome', outcome, ...messageArgs], {
-      quiet: true,
-    })
+  if (outcome === 'finished' && (teammate === undefined || teammate === null)) {
+    leadTurnFinished(rawId, message)
+    return
   }
+
+  const messageArgs = message === undefined ? [] : flagValueArgs('--message', message)
+  const record = (): void => {
+    for (const id of leaves) {
+      invokeDashboardBin(
+        bin,
+        ['session', 'turn', '--id', id, '--outcome', outcome, ...messageArgs],
+        { quiet: true }
+      )
+    }
+  }
+
+  if (outcome === 'failed' && (teammate === undefined || teammate === null)) {
+    leadTurnFailed(rawId, message, record)
+    return
+  }
+
+  record()
 }
 
 const recordTurnStart = (

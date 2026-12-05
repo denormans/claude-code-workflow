@@ -30,6 +30,7 @@ import {
   runLinkAdd,
 } from '../dashboard/lifecycle.ts'
 import { readStdin, runWait } from '../dashboard/background-wait.ts'
+import { runTeammatesSync } from '../dashboard/teammates-sync.ts'
 import { runTurnEnd, runTurnStart } from '../dashboard/turn-outcome.ts'
 import { runReadAnswers, runReadComments } from '../dashboard/read.ts'
 import { runStatus } from '../dashboard/status.ts'
@@ -135,6 +136,20 @@ const turnStartCommand = buildCommand({
   },
   func(flags: { session?: string; 'started-at': string; interactive: boolean }) {
     runTurnStart(flags.session, flags['started-at'], flags.interactive)
+  },
+})
+
+const teammatesSyncCommand = buildCommand({
+  docs: {
+    brief:
+      'Save the in-process team the wake mod read, given as JSON on stdin (run by hooks/wake.ts)',
+  },
+  parameters: {
+    flags: { session: sessionFlag },
+    positional: { kind: 'tuple', parameters: [] },
+  },
+  func(flags: { session?: string }) {
+    runTeammatesSync(flags.session, readStdin())
   },
 })
 
@@ -464,6 +479,7 @@ const sessionRoutes = buildRouteMap({
     wait: waitCommand,
     'turn-end': turnEndCommand,
     'turn-start': turnStartCommand,
+    'teammates-sync': teammatesSyncCommand,
     pause: pauseCommand,
     resume: resumeCommand,
     end: endCommand,
@@ -610,6 +626,13 @@ const itemAddCommand = buildCommand({
         'ID of an item this one takes the place of, such as one you withdrew for it (repeatable)'
       ),
       related: referenceFlag('related', 'ID of an item this one is about (repeatable)'),
+      agent: {
+        kind: 'parsed',
+        parse: parseNonBlankString('--agent'),
+        brief:
+          "Agent id of the agent posting this item when it is not the lead (for example a teammate's permission request). `item consume --all` and `item withdraw --all` leave the item to that agent, which acts on it with `--item`. They take it only once that agent's hold has visibly ended: its permission hold file names a different item, or is gone while CLAUDE_CODE_SESSION_ID is set. Only for --type question or approval",
+        optional: true,
+      },
       session: sessionFlag,
     },
     positional: { kind: 'tuple', parameters: [] },
@@ -627,6 +650,7 @@ const itemAddCommand = buildCommand({
     answers: string[]
     replaces: string[]
     related: string[]
+    agent?: string
   }) {
     runItemAdd(flags.type, flags.prompt, {
       session: flags.session,
@@ -636,6 +660,7 @@ const itemAddCommand = buildCommand({
       stalls: flags.stalls,
       whyMine: flags['why-mine'],
       defer: flags.defer,
+      agent: flags.agent,
       references: [
         ...flags.answers.map((itemId) => ({ kind: 'answers' as const, itemId })),
         ...flags.replaces.map((itemId) => ({ kind: 'replaces' as const, itemId })),

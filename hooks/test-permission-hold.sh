@@ -55,8 +55,9 @@ check_not_contains() {
 # is read from bin/config/* files written by each case below.
 make_root() {
   local root="$1"
-  mkdir -p "$root/hooks" "$root/bin/config"
+  mkdir -p "$root/hooks/lib" "$root/bin/config"
   cp "$HOOK_SCRIPT" "$root/hooks/permission-hold.sh"
+  cp "$(dirname "$HOOK_SCRIPT")/lib/actor.sh" "$root/hooks/lib/actor.sh"
   chmod +x "$root/hooks/permission-hold.sh"
   cat > "$root/bin/dashboard" <<'STUB'
 #!/usr/bin/env bash
@@ -84,17 +85,28 @@ case "$1" in
         done
         printf '%s\n' "${REDACTED[*]}" >> "$LOG"
         printf '%s' "$PROMPT_VALUE" > "$DIR/last-prompt.txt"
+        if [[ -f "$CONFIG/capture-file-on-add" ]]; then
+          cp "$(cat "$CONFIG/capture-file-on-add")" "$DIR/captured-on-add.raw" 2>/dev/null || true
+        fi
+        if [[ -f "$CONFIG/delete-file-on-add" ]]; then
+          rm -f "$(cat "$CONFIG/delete-file-on-add")"
+        fi
         if [[ -f "$CONFIG/item-id" ]]; then
           printf '{"itemId":"%s"}\n' "$(cat "$CONFIG/item-id")"
         else
           printf '{}\n'
         fi
+        [[ -f "$CONFIG/add-exits-1" ]] && exit 1
         ;;
       consume)
         printf '%s\n' "$*" >> "$LOG"
         ;;
       withdraw)
         printf '%s\n' "$*" >> "$LOG"
+        if [[ -f "$CONFIG/withdraw-fails" ]]; then
+          echo "board unreachable" >&2
+          exit 1
+        fi
         ;;
     esac
     ;;
@@ -216,6 +228,8 @@ check "1: stdout is exactly the allow decision" \
   "$HOOK_STDOUT"
 check "1: the log records the request and the board's allow" "requested board-allow" "$(log_events "$HOME1")"
 check "1: agent_id is null when the payload has none" "null" "$(log_field "$HOME1" 0 '.agent_id | tostring')"
+check_not_contains "1: the main agent's hold is not tagged with an agent id" \
+  "$(calls_log "$ROOT1")" "--agent"
 
 # --- 2: board answers rejected with a note -----------------------------------------------------
 ROOT2="$TMP_ROOT/c2"
@@ -246,6 +260,8 @@ check "3: stdout is empty when item add returns no itemId" "" "$HOOK_STDOUT"
 check_not_contains "3: no answers call is made when item add fails" "$(calls_log "$ROOT3")" "answers"
 check "3: the log records that the prompt never reached the board" "requested not-posted" "$(log_events "$HOME3")"
 check "3: the not-posted note names the failed item add" "item add failed" "$(log_field "$HOME3" 1 .note)"
+check "3: the pending state file is removed when the item add fails" "false" \
+  "$([[ -e "$HOME3/.claude/workflow-state/permission/session-3" ]] && echo true || echo false)"
 
 # --- 4: no live leaf, transcript has a custom-title ---------------------------------------------
 ROOT4="$TMP_ROOT/c4"
@@ -513,7 +529,7 @@ check "15: exit 0 on a second prompt in the same session" "0" "$HOOK_EXIT"
 check_not_contains "15: the second prompt reuses the minted node instead of minting a new one" \
   "$(calls_log "$ROOT15")" "session enter"
 
-# --- 17: the state directory cannot be created -> the item is withdrawn, not left dangling ---
+# --- 17: the state directory cannot be created -> nothing is posted ---------------------------
 ROOT17="$TMP_ROOT/c17"
 HOME17="$TMP_ROOT/c17-home"
 make_root "$ROOT17"
@@ -523,10 +539,8 @@ set_config "$ROOT17" leaf "leaf-17"
 set_config "$ROOT17" item-id "item-17"
 run_hold_hook "$ROOT17" "$HOME17" "session-17" "Bash" "echo hi" "" "/tmp/proj"
 check "17: exit 0 when the state directory cannot be created" "0" "$HOOK_EXIT"
-check_contains "17: item withdraw is called, not consume — the item was never released" \
-  "$(calls_log "$ROOT17")" "item withdraw --item item-17 --session leaf-17"
-check_not_contains "17: item consume is never attempted on the never-released item" \
-  "$(calls_log "$ROOT17")" "item consume"
+check_not_contains "17: no item is posted without a state file to clear it by" \
+  "$(calls_log "$ROOT17")" "item add"
 check_not_contains "17: no answers poll is attempted with no state file to watch" "$(calls_log "$ROOT17")" "answers"
 
 # --- 18: PERMISSION_HOLD_DEADLINE_S shortens the poll loop's own deadline, not just get read -----
@@ -607,7 +621,7 @@ FENCED21=$(fenced_block "$LAST_PROMPT21")
 check "21: exit 0 with a fence-closing run in the tool input" "0" "$HOOK_EXIT"
 check "21: the whole tool input sits inside one fenced block" "$INJECTION21" "$FENCED21"
 
-# --- 22: the state file cannot be written, but the log can -> not-posted, and the item is withdrawn
+# --- 22: the state file cannot be written, but the log can -> not-posted, and nothing is posted
 ROOT22="$TMP_ROOT/c22"
 HOME22="$TMP_ROOT/c22-home"
 make_root "$ROOT22"
@@ -619,7 +633,7 @@ run_hold_hook "$ROOT22" "$HOME22" "session-22" "Bash" "echo hi" "" "/tmp/proj"
 check "22: exit 0 when the state file cannot be written" "0" "$HOOK_EXIT"
 check "22: the log records the request and that it was not posted" "requested not-posted" "$(log_events "$HOME22")"
 check "22: the note names the unwritable state file" "state file unwritable" "$(log_field "$HOME22" 1 .note)"
-check_contains "22: the posted item is withdrawn" "$(calls_log "$ROOT22")" "item withdraw --item item-22 --session leaf-22"
+check_not_contains "22: no item is posted" "$(calls_log "$ROOT22")" "item add"
 
 # --- 23: the log cannot be written -> the board decision is emitted exactly as without logging
 ROOT23="$TMP_ROOT/c23"
@@ -892,6 +906,173 @@ set_config "$ROOT37" answers-line "[dashboard] item item-99 (approval): rejected
 run_hold_hook "$ROOT37" "$HOME37" "session-37" "Bash" "rm -rf /tmp/x" "" "/tmp/proj"
 BEHAVIOR37=$(printf '%s' "$HOOK_STDOUT" | jq -r '.hookSpecificOutput.decision.behavior' 2>/dev/null)
 check "37: the item's own approved line decides, not the foreign line quoting it" "allow" "$BEHAVIOR37"
+
+# --- Agents sharing the session each have their own hold, and a teammate is named (FLOW-484) ----
+# $1 root, $2 HOME, $3 session id, $4 agent_id, $5 transcript. Sets HOOK_EXIT.
+run_agent_hold_hook() {
+  local root="$1" home_dir="$2" session_id="$3" agent="$4" transcript="$5" input
+  input=$(jq -n --arg sid "$session_id" --arg agent "$agent" --arg tp "$transcript" \
+    '{session_id: $sid, agent_id: $agent, tool_name: "Bash", tool_input: {command: "echo hi"},
+      transcript_path: $tp, cwd: "/tmp/proj"}')
+  HOOK_EXIT=0
+  printf '%s' "$input" | HOME="$home_dir" CLAUDE_CONFIG_DIR="$home_dir/.claude" \
+    PERMISSION_POLL_INTERVAL_S=0 bash "$root/hooks/permission-hold.sh" >/dev/null 2>&1 || HOOK_EXIT=$?
+}
+
+# --- 38: an in-process teammate's hold is its own file, and the request names the teammate
+ROOT38="$TMP_ROOT/c38"
+HOME38="$TMP_ROOT/c38-home"
+make_root "$ROOT38"
+mkdir -p "$HOME38/.claude/workflow-state/permission" "$TMP_ROOT/c38-session/subagents"
+printf '%s %s\n' "item-lead" "target-lead" > "$HOME38/.claude/workflow-state/permission/session-38"
+jq -n '{taskKind: "in_process_teammate", name: "impl-38", agentType: "impl-38",
+  spawnedAgentType: "workflow:implementer"}' \
+  > "$TMP_ROOT/c38-session/subagents/agent-aimpl-38-0123456789abcdef.meta.json"
+set_config "$ROOT38" leaf "leaf-38"
+set_config "$ROOT38" item-id "item-38"
+set_config "$ROOT38" answers-line "[dashboard] item item-38 (approval): approved"
+set_config "$ROOT38" capture-state-file \
+  "$HOME38/.claude/workflow-state/permission/session-38.aimpl-38-0123456789abcdef"
+run_agent_hold_hook "$ROOT38" "$HOME38" "session-38" "aimpl-38-0123456789abcdef" \
+  "$TMP_ROOT/c38-session.jsonl"
+check "38: exit 0" "0" "$HOOK_EXIT"
+check "38: the hold was written to the teammate's own file" "item-38 leaf-38" \
+  "$(tr -d '\n' < "$ROOT38/bin/captured-state.raw" 2>/dev/null)"
+check "38: the lead's hold is untouched" "item-lead target-lead" \
+  "$(tr -d '\n' < "$HOME38/.claude/workflow-state/permission/session-38")"
+EXPECTED_PROMPT38='**Bash** from teammate **impl-38** is waiting for permission in a terminal session.
+
+```
+echo hi
+```
+
+Approve to run it, reject to deny it. You can also answer in the terminal — whichever lands first wins.'
+check "38: the prompt is exactly the teammate's request" "true" \
+  "$(printf '%s' "$EXPECTED_PROMPT38" | cmp -s - "$ROOT38/bin/last-prompt.txt" && echo true || echo false)"
+check_contains "38: the item is tagged with the teammate's agent id" \
+  "$(calls_log "$ROOT38")" "--agent aimpl-38-0123456789abcdef"
+check_not_contains "38: an in-process teammate does not nest a node of its own" \
+  "$(calls_log "$ROOT38")" "--parent-session"
+
+# --- 39: a malformed agent_id is not posted, and never uses the main agent's hold
+ROOT39="$TMP_ROOT/c39"
+HOME39="$TMP_ROOT/c39-home"
+make_root "$ROOT39"
+mkdir -p "$HOME39"
+set_config "$ROOT39" leaf "leaf-39"
+set_config "$ROOT39" item-id "item-39"
+run_agent_hold_hook "$ROOT39" "$HOME39" "session-39" "../session-39" ""
+check "39: exit 0" "0" "$HOOK_EXIT"
+check "39: the log says why it was not posted" "requested not-posted" "$(log_events "$HOME39")"
+check "39: the note names the malformed agent_id" "malformed agent_id" "$(log_field "$HOME39" 1 .note)"
+check "39: no item was posted" "" "$(grep -F 'item add' "$ROOT39/bin/calls.log" || true)"
+
+# --- 40: the state file is pending while the item is posted, then names the item --------------------
+ROOT40="$TMP_ROOT/c40"
+HOME40="$TMP_ROOT/c40-home"
+make_root "$ROOT40"
+mkdir -p "$HOME40"
+set_config "$ROOT40" leaf "leaf-40"
+set_config "$ROOT40" item-id "item-40"
+set_config "$ROOT40" answers-line "[dashboard] item item-40 (approval): approved"
+set_config "$ROOT40" capture-file-on-add "$HOME40/.claude/workflow-state/permission/session-40"
+set_config "$ROOT40" capture-state-file "$HOME40/.claude/workflow-state/permission/session-40"
+run_hold_hook "$ROOT40" "$HOME40" "session-40" "Bash" "echo hi" "" "/tmp/proj"
+check "40: exit 0" "0" "$HOOK_EXIT"
+check "40: while the item is posted the file reads pending and the target" "pending leaf-40" \
+  "$(cat "$ROOT40/bin/captured-on-add.raw" 2>/dev/null || true)"
+check "40: once the item exists the file names it and the target" "item-40 leaf-40" \
+  "$(tr -d '\n' < "$ROOT40/bin/captured-state.raw" 2>/dev/null || true)"
+
+# --- 41: the call is resolved while the item is posted -> the new item is withdrawn ---------------
+ROOT41="$TMP_ROOT/c41"
+HOME41="$TMP_ROOT/c41-home"
+make_root "$ROOT41"
+mkdir -p "$HOME41"
+set_config "$ROOT41" leaf "leaf-41"
+set_config "$ROOT41" item-id "item-41"
+set_config "$ROOT41" delete-file-on-add "$HOME41/.claude/workflow-state/permission/session-41"
+run_hold_hook "$ROOT41" "$HOME41" "session-41" "Bash" "echo hi" "" "/tmp/proj"
+check "41: exit 0" "0" "$HOOK_EXIT"
+check_contains "41: the item just posted is withdrawn" "$(calls_log "$ROOT41")" \
+  "item withdraw --item item-41 --session leaf-41"
+check_not_contains "41: no answers poll is made" "$(calls_log "$ROOT41")" "answers"
+check "41: no state file is left" "false" \
+  "$([[ -e "$HOME41/.claude/workflow-state/permission/session-41" ]] && echo true || echo false)"
+check "41: the log says it was cleared while posting" "cleared while posting" "$(log_field "$HOME41" 1 .note)"
+
+# --- 42: the state file is replaced by a rename, so a reader never sees it truncated ---------------
+# A stub mv logs the destination's previous contents and the source's contents at each rename: each
+# rename moves a complete source file into place. An absent destination reads the same as an empty one.
+ROOT42="$TMP_ROOT/c42"
+HOME42="$TMP_ROOT/c42-home"
+make_root "$ROOT42"
+mkdir -p "$HOME42"
+set_config "$ROOT42" leaf "leaf-42"
+set_config "$ROOT42" item-id "item-42"
+set_config "$ROOT42" answers-line "[dashboard] item item-42 (approval): approved"
+cat > "$ROOT42/bin/mv" <<'MVSTUB'
+#!/usr/bin/env bash
+DEST="${*: -1}"
+SRC="${*: -2:1}"
+printf 'dest=%s src=%s\n' "$(cat "$DEST" 2>/dev/null)" "$(cat "$SRC" 2>/dev/null)" >> "$(dirname "$0")/mv.log"
+exec /bin/mv "$@"
+MVSTUB
+chmod +x "$ROOT42/bin/mv"
+INPUT42=$(jq -n --arg sid "session-42" --arg tn "Bash" --arg cmd "echo hi" \
+  --arg tp "" --arg cwd "/tmp/proj" \
+  '{session_id: $sid, tool_name: $tn, tool_input: {command: $cmd}, transcript_path: $tp, cwd: $cwd}')
+HOOK_EXIT=0
+HOOK_STDOUT=$(printf '%s' "$INPUT42" | PATH="$ROOT42/bin:$PATH" HOME="$HOME42" CLAUDE_CONFIG_DIR="$HOME42/.claude" \
+  PERMISSION_POLL_INTERVAL_S=0 \
+  bash "$ROOT42/hooks/permission-hold.sh" 2>/dev/null) || HOOK_EXIT=$?
+check "42: exit 0" "0" "$HOOK_EXIT"
+check "42: each rename moves a complete source file into place over the listed previous contents" \
+  "dest= src=pending leaf-42
+dest=pending leaf-42 src=item-42 leaf-42" "$(cat "$ROOT42/bin/mv.log" 2>/dev/null || true)"
+check "42: no temp file is left behind" "" \
+  "$(find "$HOME42/.claude/workflow-state/permission" -name '.tmp.*' 2>/dev/null)"
+
+# --- 43: the unposted item cannot be withdrawn -> its id and the failure reach stderr ---------------
+ROOT43="$TMP_ROOT/c43"
+HOME43="$TMP_ROOT/c43-home"
+make_root "$ROOT43"
+mkdir -p "$HOME43"
+set_config "$ROOT43" leaf "leaf-43"
+set_config "$ROOT43" item-id "item-43"
+set_config "$ROOT43" withdraw-fails "1"
+set_config "$ROOT43" delete-file-on-add "$HOME43/.claude/workflow-state/permission/session-43"
+INPUT43=$(jq -n --arg sid "session-43" --arg tn "Bash" --arg cmd "echo hi" \
+  --arg tp "" --arg cwd "/tmp/proj" \
+  '{session_id: $sid, tool_name: $tn, tool_input: {command: $cmd}, transcript_path: $tp, cwd: $cwd}')
+HOOK_EXIT=0
+printf '%s' "$INPUT43" | HOME="$HOME43" CLAUDE_CONFIG_DIR="$HOME43/.claude" PERMISSION_POLL_INTERVAL_S=0 \
+  bash "$ROOT43/hooks/permission-hold.sh" >"$TMP_ROOT/c43-out" 2>"$TMP_ROOT/c43-err" || HOOK_EXIT=$?
+check "43: exit 0 as when the withdraw works" "0" "$HOOK_EXIT"
+check "43: stderr names the item, its session and the failure" \
+  "permission-hold: item item-43 on leaf-43 could not be withdrawn and may still be open on the board: board unreachable" \
+  "$(cat "$TMP_ROOT/c43-err")"
+check "43: no state file is left" "false" \
+  "$([[ -e "$HOME43/.claude/workflow-state/permission/session-43" ]] && echo true || echo false)"
+
+# --- 44: item add prints an id but exits 1 -> the item is posted, so the hold carries on ----------
+ROOT44="$TMP_ROOT/c44"
+HOME44="$TMP_ROOT/c44-home"
+make_root "$ROOT44"
+mkdir -p "$HOME44"
+set_config "$ROOT44" leaf "leaf-44"
+set_config "$ROOT44" item-id "item-44"
+set_config "$ROOT44" add-exits-1 "1"
+set_config "$ROOT44" answers-line "[dashboard] item item-44 (approval): approved"
+run_hold_hook "$ROOT44" "$HOME44" "session-44" "Bash" "echo hi" "" "/tmp/proj"
+check "44: exit 0" "0" "$HOOK_EXIT"
+check "44: the board's allow is returned for the item that was posted" \
+  '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}' \
+  "$HOOK_STDOUT"
+check "44: the log records the request and the board's allow, never not-posted" \
+  "requested board-allow" "$(log_events "$HOME44")"
+check "44: the answers poll names the posted item" "true" \
+  "$([[ "$(calls_log "$ROOT44")" == *"item-44"* ]] && echo true || echo false)"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

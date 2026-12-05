@@ -358,7 +358,7 @@ for mode in session subagent; do
     "$HOOK_SCRIPT" >"$TMP_ROOT/real-$mode.txt" 2>"$TMP_ROOT/realerr-$mode.txt"
     want_event=SessionStart
   else
-    "$HOOK_SCRIPT" subagent >"$TMP_ROOT/real-$mode.txt" 2>"$TMP_ROOT/realerr-$mode.txt"
+    "$HOOK_SCRIPT" subagent </dev/null >"$TMP_ROOT/real-$mode.txt" 2>"$TMP_ROOT/realerr-$mode.txt"
     want_event=SubagentStart
   fi
   RCREAL=$?
@@ -391,6 +391,41 @@ for canary in CANARY-PRD-9Z CANARY-77 docs/plans; do
   case "$CTX9" in *"$canary"*) r=leaked ;; *) r=absent ;; esac
   check "subagent injection: $canary absent" "absent" "$r"
 done
+
+# --- Case 10: an in-process teammate is told its agent id; a sub-agent is not (FLOW-484) ---------
+META10="$TMP_ROOT/s10/subagents"
+mkdir -p "$META10"
+jq -n '{taskKind: "in_process_teammate", name: "impl", agentType: "impl",
+  spawnedAgentType: "workflow:implementer"}' >"$META10/agent-aimpl-0123456789abcdef.meta.json"
+jq -n '{agentType: "workflow:researcher"}' >"$META10/agent-a0123456789abcdef0.meta.json"
+start_payload() {
+  jq -n --arg id "$1" --arg t "$TMP_ROOT/s10.jsonl" \
+    '{hook_event_name: "SubagentStart", session_id: "s10", agent_id: $id, agent_type: "x", transcript_path: $t}'
+}
+start_payload aimpl-0123456789abcdef | "$HOOK_SCRIPT" subagent >"$TMP_ROOT/out10a.txt" 2>"$TMP_ROOT/err10a.txt"
+check "teammate: exit 0" "0" "$?"
+check_file "teammate: stderr empty" "$TMP_ROOT/empty.txt" "$TMP_ROOT/err10a.txt"
+CTX10A="$(extract_context <"$TMP_ROOT/out10a.txt")"
+EXPECTED_BLOCK10='<EXTREMELY_IMPORTANT>
+Your agent id is aimpl-0123456789abcdef. You share your team lead'"'"'s session, so record your own workflow entry with it, before your first file edit:
+  workflow-state record-entry --phase <phase> --key "<TICKET-ID>" --agent "aimpl-0123456789abcdef"
+Never run workflow-state bypass, or a dashboard session command other than status, key or heartbeat: they change your team lead'"'"'s state.
+</EXTREMELY_IMPORTANT>'
+printf '%s\n' "$CTX10A" | awk '/^<EXTREMELY_IMPORTANT>$/ { block = "" } { block = block $0 "\n" } END { printf "%s", block }' \
+  >"$TMP_ROOT/block10a.txt"
+printf '%s\n' "$EXPECTED_BLOCK10" >"$TMP_ROOT/expected-block10.txt"
+check_file "teammate: the agent id block is exactly the expected text" \
+  "$TMP_ROOT/expected-block10.txt" "$TMP_ROOT/block10a.txt"
+case "$CTX10A" in *"<keep-it-simple>"*) r=yes ;; *) r=no ;; esac
+check "teammate: the rules block is still there" "yes" "$r"
+check "teammate: two blocks" "2" "$(printf '%s' "$CTX10A" | grep -c '<EXTREMELY_IMPORTANT>')"
+start_payload aimpl-0123456789abcdef | "$HOOK_SCRIPT" subagent >"$TMP_ROOT/out10b.txt" 2>/dev/null
+check_file "teammate: the same text on every run" "$TMP_ROOT/out10a.txt" "$TMP_ROOT/out10b.txt"
+start_payload a0123456789abcdef0 | "$HOOK_SCRIPT" subagent >"$TMP_ROOT/out10c.txt" 2>/dev/null
+CTX10C="$(extract_context <"$TMP_ROOT/out10c.txt")"
+check "sub-agent: one block, the rules only" "1" "$(printf '%s' "$CTX10C" | grep -c '<EXTREMELY_IMPORTANT>')"
+case "$CTX10C" in *"agent id"*) r=leaked ;; *) r=absent ;; esac
+check "sub-agent: not told an agent id" "absent" "$r"
 
 # --- Summary ---------------------------------------------------------------
 echo

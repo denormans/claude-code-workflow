@@ -9,11 +9,12 @@
 # "Leaves the decision to the terminal" is deliberately weaker than "leaves the flow unchanged".
 # Whether answering the terminal releases a hook that is still holding has never been measured:
 # every pty run in the arch doc drove the hook, not the keyboard, and in each the gated call ran
-# only after the hook returned. permission-clear.sh registers on four events, and three of them —
+# only after the hook returned. permission-clear.sh registers on six events, and three of them —
 # PostToolUse, PostToolUseFailure, PermissionDenied — cannot fire until the call has resolved. The
-# fourth, Stop, covers a manual terminal deny, and would end the hold within one poll interval by
-# deleting the state file this loop watches. Whether Stop fires while this hook is still holding is
-# the unmeasured part. Measure that direction before strengthening this sentence.
+# other three cover a manual terminal deny: Stop ends only the main agent's hold, and SubagentStop
+# or TeammateIdle ends another agent's. Each would end the hold within one poll interval by
+# deleting the state file this loop watches. Whether any of them fires while this hook is still
+# holding is the unmeasured part. Measure that direction before strengthening this sentence.
 #
 # The terminal prompt is NOT withheld while this runs — measured on 2.1.274, recorded in the
 # architecture doc's timing table. Board and terminal race; whoever answers first wins.
@@ -72,6 +73,11 @@ log_event requested
 case "$SESSION_ID" in
   *[!a-zA-Z0-9_-]*) log_event not-posted "malformed session_id"; exit 0 ;;
 esac
+# A sub-agent or in-process teammate shares the session id, so its hold is keyed by its agent id
+# too. One that could not be keyed must not fall back to the main agent's hold.
+case "$AGENT_ID" in
+  *[!a-zA-Z0-9_-]*) log_event not-posted "malformed agent_id"; exit 0 ;;
+esac
 
 [[ -z "$TOOL_NAME" ]] && { log_event not-posted "no tool_name"; exit 0; }
 
@@ -82,7 +88,8 @@ esac
 export CLAUDE_CODE_SESSION_ID="$SESSION_ID"
 
 STATE_DIR="${STAMP_HOME}/.claude/workflow-state/permission"
-STATE_FILE="${STATE_DIR}/${SESSION_ID}"
+# A session id never contains a dot, so no agent's file can share a name with the main agent's.
+STATE_FILE="${STATE_DIR}/${SESSION_ID}${AGENT_ID:+.${AGENT_ID}}"
 
 # One poll every 3s, giving up after PERMISSION_HOLD_DEADLINE_S (default 570s). The value must sit
 # inside the hook's own 600s timeout (hooks.json) so the deadline path still gets to run rather than
@@ -140,11 +147,12 @@ derive_title() {
 
 # A teammate is its own Claude process with its own session_id and no agent_id, so nothing above
 # ties it to the lead that spawned it. Its transcript records carry teamName/agentName, and the team
-# config names the lead's session id (the same path rule as mailbox/teammate-deaths.ts's
-# loadTeamConfig). A teammate's board node nests under the lead's current node (FLOW-378), so its
-# prompts sit under the story instead of a stray top-level session. The items stay on the teammate's
-# own node: on the lead's node, the lead agent — woken by the lead's wake mod, which reads answers
-# without consuming them — could consume the answer before this hook reads it.
+# config's leadSessionId is taken as the lead's session id (the same path rule as
+# mailbox/teammate-deaths.ts's readTeamConfig). A teammate's board node nests under the lead's
+# current node (FLOW-378), so its prompts sit under the story instead of a stray top-level session.
+# The items stay on the teammate's own node: on the lead's node, the lead agent — woken by the
+# lead's wake mod, which reads answers without consuming them — could consume the answer before
+# this hook reads it.
 # teammate-session-end.sh ends that node when the teammate's session ends.
 TEAM_NAME=""
 AGENT_NAME=""
@@ -216,6 +224,13 @@ FENCE=$(printf "%${FENCE_LEN}s" '' | tr ' ' '`')
 
 ASKER="**${TOOL_NAME}**"
 [[ -n "$LEAD_SESSION_ID" ]] && ASKER="**${TOOL_NAME}** from teammate **${AGENT_NAME}**"
+# An in-process teammate asks from its lead's session, so its name comes from its own metadata.
+if [[ -n "$AGENT_ID" && -r "${SCRIPT_DIR}/lib/actor.sh" ]] && source "${SCRIPT_DIR}/lib/actor.sh"; then
+  identify_actor "$INPUT"
+  if [[ "$ACTOR_KIND" == "in-process-teammate" && "$ACTOR_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    ASKER="**${TOOL_NAME}** from teammate **${ACTOR_NAME}**"
+  fi
+fi
 PROMPT=$(printf '%s\n' \
   "${ASKER} is waiting for permission in a terminal session." \
   "" \
@@ -225,8 +240,47 @@ PROMPT=$(printf '%s\n' \
   "" \
   "Approve to run it, reject to deny it. You can also answer in the terminal — whichever lands first wins.")
 
-ITEM_ID=$("$DASHBOARD" item add --type approval --approval-kind hold --session "$TARGET" --prompt "$PROMPT" 2>/dev/null | jq -r '.itemId // empty' 2>/dev/null) || ITEM_ID=""
-[[ -z "$ITEM_ID" ]] && { log_event not-posted "item add failed"; exit 0; }
+# No mode at or above ~/.claude: that tree is shared with the rest of Claude Code and this hook
+# does not own it. 0700 from workflow-state down, force-set on every call — `-m` only applies to a
+# directory mkdir actually creates, so an existing 755 from before this hook stays 755 without the
+# explicit chmod.
+mkdir -p "${STAMP_HOME}/.claude" 2>/dev/null || true
+mkdir -p -m 700 "${STAMP_HOME}/.claude/workflow-state" 2>/dev/null || true
+mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
+chmod 700 "${STAMP_HOME}/.claude/workflow-state" "$STATE_DIR" 2>/dev/null || true
+# Replaces STATE_FILE with `$1 <target>` by renaming a temp file in the same directory onto it, so a
+# reader never sees it truncated. The trailing newline is load-bearing, not cosmetic: `read` returns
+# 1 on a final line that has none, even though it assigns every field, so a file written without it
+# makes the reader's exit status lie. Measured: `printf '%s %s' a b > f; read -r A B < f` exits 1
+# with A=a and B=b.
+write_state_file() {
+  local tmp="${STATE_DIR}/.tmp.${SESSION_ID}.$$"
+
+  if (umask 077 && printf '%s %s\n' "$1" "$TARGET" > "$tmp") 2>/dev/null && mv -f "$tmp" "$STATE_FILE" 2>/dev/null; then
+    return 0
+  fi
+
+  rm -f "$tmp" 2>/dev/null || true
+  return 1
+}
+
+# The state file exists before the item does, first field `pending`: `item add --agent` records the
+# owner before this hook knows the item id, and a lead `--all` that landed in that gap would
+# otherwise find no hold for the owner. permission-clear.sh deletes a pending file without a
+# withdraw, since a pending file carries no item id to withdraw; if `item add` had already created
+# the item by then, the check after the post withdraws it. A clear that lands between that check
+# and the rewrite below is not covered: the rewrite recreates the file, so that hold is not
+# cleared. A failed mkdir or write (read-only or full ~/.claude) leaves no state file for the
+# clearing hook to find, so nothing is posted.
+write_state_file pending || { log_event not-posted "state file unwritable"; exit 0; }
+
+# An agent's hold is tagged with its id, so the lead's `consume --all` and `withdraw --all` leave it
+# to its owner until the state file written above names another item or is removed, the removed
+# case counting only when CLAUDE_CODE_SESSION_ID is set. The id was checked against the agent-id
+# pattern above.
+ITEM_ID=$("$DASHBOARD" item add --type approval --approval-kind hold --session "$TARGET" ${AGENT_ID:+--agent "$AGENT_ID"} --prompt "$PROMPT" 2>/dev/null | jq -r '.itemId // empty' 2>/dev/null) || true
+# An id on stdout means the item exists, whatever item add exited with.
+[[ -z "$ITEM_ID" ]] && { rm -f "$STATE_FILE" 2>/dev/null || true; log_event not-posted "item add failed"; exit 0; }
 
 finish() {
   "$DASHBOARD" item consume --item "$ITEM_ID" --session "$TARGET" >/dev/null 2>&1 || true
@@ -237,28 +291,22 @@ finish() {
 # refuses it (it requires state=released with readAt set) — `item withdraw` is the verb for an item
 # that is still open, the same one permission-clear.sh uses for an unanswered item.
 withdraw_unposted() {
-  "$DASHBOARD" item withdraw --item "$ITEM_ID" --session "$TARGET" >/dev/null 2>&1 || true
+  local failure
+  if ! failure=$("$DASHBOARD" item withdraw --item "$ITEM_ID" --session "$TARGET" 2>&1 >/dev/null); then
+    echo "permission-hold: item ${ITEM_ID} on ${TARGET} could not be withdrawn and may still be open on the board: ${failure:-no output}" >&2
+  fi
   rm -f "$STATE_FILE" 2>/dev/null || true
 }
 
-# No mode at or above ~/.claude: that tree is shared with the rest of Claude Code and this hook
-# does not own it. 0700 from workflow-state down, force-set on every call — `-m` only applies to a
-# directory mkdir actually creates, so an existing 755 from before this hook stays 755 without the
-# explicit chmod.
-mkdir -p "${STAMP_HOME}/.claude" 2>/dev/null || true
-mkdir -p -m 700 "${STAMP_HOME}/.claude/workflow-state" 2>/dev/null || true
-mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
-chmod 700 "${STAMP_HOME}/.claude/workflow-state" "$STATE_DIR" 2>/dev/null || true
-# Trailing newline is load-bearing, not cosmetic: `read` returns 1 on a final line that has none,
-# even though it assigns every field, so a file written without it makes the reader's exit status
-# lie. Measured: `printf '%s %s' a b > f; read -r A B < f` exits 1 with A=a and B=b.
-(umask 077 && printf '%s %s\n' "$ITEM_ID" "$TARGET" > "$STATE_FILE") 2>/dev/null || true
-chmod 600 "$STATE_FILE" 2>/dev/null || true
-# A failed mkdir/write above (read-only or full ~/.claude) leaves no state file for the clearing
-# hook to find, and the poll loop below treats a missing state file as "already cleared" without
-# ever running — falling straight through to the bottom of the script and leaving the item posted
-# with nothing to withdraw it. Catch that here, the same way an external clear is handled.
-[[ -f "$STATE_FILE" ]] || { withdraw_unposted; log_event not-posted "state file unwritable"; exit 0; }
+# The pending file gone means the clearing hook resolved the call while the item was being posted;
+# it skipped the withdraw because it found no item id, so the item just posted is withdrawn here.
+[[ -f "$STATE_FILE" ]] || { withdraw_unposted; log_event not-posted "cleared while posting"; exit 0; }
+# An unwritable file leaves the file pending, and a clear would then skip the withdraw too.
+if ! write_state_file "$ITEM_ID"; then
+  withdraw_unposted
+  log_event not-posted "state file unwritable"
+  exit 0
+fi
 
 ITEM_HEADER="[dashboard] item ${ITEM_ID} ("
 DEADLINE=$(( $(date +%s) + HOLD_DEADLINE_S ))

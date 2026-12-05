@@ -16,8 +16,17 @@ FILE_PATH=$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // empty' 2>/dev
 AGENT_TYPE=$(printf '%s' "$INPUT" | jq -r '.agent_type // empty' 2>/dev/null) || AGENT_TYPE=""
 AGENT_ID=$(printf '%s' "$INPUT" | jq -r '.agent_id // empty' 2>/dev/null) || AGENT_ID=""
 
+# An in-process teammate also carries an agent_id, but its agent_type is its name, and it is durable
+# whatever its role (FLOW-484). Only an agent identified as a sub-agent is exempt; one that can't be
+# identified stays blocked.
 if [[ -n "$AGENT_ID" && ( "$AGENT_TYPE" == "artifact-viewer" || "$AGENT_TYPE" == *":artifact-viewer" ) ]]; then
-  exit 0
+  ACTOR_LIB="$(dirname "${BASH_SOURCE[0]:-$0}")/lib/actor.sh"
+  if [[ -r "$ACTOR_LIB" ]] && source "$ACTOR_LIB"; then
+    identify_actor "$INPUT"
+    if [[ "$ACTOR_KIND" == "subagent" ]]; then
+      exit 0
+    fi
+  fi
 fi
 
 shopt -s nocasematch

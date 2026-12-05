@@ -1,5 +1,5 @@
 import { createReadStream, existsSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, join, relative, sep } from 'node:path'
+import { basename, dirname, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   attributeSession,
@@ -24,6 +24,7 @@ import {
   createWholeReadCollector,
   formatWholeReadJson,
   formatWholeReadTable,
+  isObject,
   summarizeWholeReads,
   type WholeReadReport,
 } from './whole-reads.ts'
@@ -46,26 +47,34 @@ export type UsageResponse = TokenUsage & {
   // parent by attachParentSession so subagent usage rolls up; role and ticket attribution need the
   // teammate's own identity, which that rewrite destroys.
   //
-  // Undefined only after mergeDuplicate finds two physical records behind the same response key that
-  // disagree on which session produced them (e.g. the same request logged into two transcripts under
-  // two different session ids). Neither candidate is more trustworthy than the other, so attribution
-  // is dropped rather than handed to whichever record the file scan happened to visit last — the same
-  // agreement-or-absence shape setAgreedValue already applies to spawn-record fields in
-  // attribution.ts.
+  // Undefined only after mergeDuplicate finds two physical records behind the same response key
+  // that disagree on which session produced them (e.g. the same request logged into two transcripts
+  // under two different session ids), or on which in-process agent did (see mergeDuplicate).
+  // Neither candidate is more trustworthy than the other, so attribution is dropped rather than
+  // handed to whichever record the file scan happened to visit last — the same agreement-or-absence
+  // shape setAgreedValue already applies to spawn-record fields in attribution.ts.
   rawSessionId?: string
   sessionName?: string
   model: string
-  // False when this response was parsed from a `subagents/agent-*.jsonl` file rather than the
-  // session's own top-level transcript. A sub-agent transcript is stamped with the parent's own
-  // sessionId (see resolveRole in attribution.ts), so its tokens roll up into the parent's role —
-  // correct for tokensByRole, a cost question — but its model is not the role's own model, which is
-  // why buildTicketRows in per-ticket.ts excludes it from tokensByRoleModel specifically.
+  // False when this response was parsed from a sub-agent's `subagents/agent-*.jsonl` file rather
+  // than the session's own top-level transcript. An in-process teammate's transcript lives under
+  // `subagents/` too but is its own (see transcriptIdentity). A sub-agent transcript is stamped
+  // with the parent's own sessionId (see resolveRole in attribution.ts), so its tokens roll up into
+  // the parent's role — correct for tokensByRole, a cost question — but its model is not the role's
+  // own model, which is why buildTicketRows in per-ticket.ts excludes it from tokensByRoleModel
+  // specifically.
   ownTranscript: boolean
   // Set only when ownTranscript is false, to the `agentType` read from the sibling
   // `agent-<id>.meta.json` next to the sub-agent's own transcript file. A missing or unreadable meta
   // file, invalid JSON, or a non-string or empty `agentType` all fall back to the sentinel 'unknown'
   // -- the response still keeps its tokens and role either way.
   subagentType?: string
+  // Set when the response came from an in-process teammate's own transcript, or from a sub-agent
+  // that teammate spawned, to the teammate's `agent_id`. An in-process teammate shares its lead's
+  // session id, so rawSessionId alone would attribute its usage to the lead; attribution reads this
+  // instead. A teammate's own transcript counts as ownTranscript, the same as a pane teammate's
+  // top-level transcript.
+  inProcessAgentId?: string
   role?: Role
   ticket?: string
   ticketSource?: TicketSource
@@ -81,6 +90,7 @@ export type UsageRow = Omit<
   UsageResponse,
   | 'rawSessionId'
   | 'ownTranscript'
+  | 'inProcessAgentId'
   | 'role'
   | 'ticket'
   | 'ticketSource'
@@ -208,8 +218,9 @@ export const collectClaudeUsage = async (
 ): Promise<UsageReport> => {
   const stderr = options.stderr ?? writeToStderr
   const projectsDir = join(options.claudeDir, 'projects')
-  if (!existsSync(projectsDir))
+  if (!existsSync(projectsDir)) {
     throw new Error(`Claude projects directory not found: ${projectsDir}`)
+  }
 
   const responses = new Map<string, UsageResponse>()
   const sessionNames = new Map<string, string>()
@@ -219,11 +230,19 @@ export const collectClaudeUsage = async (
   const attributionIndex = createAttributionIndex()
   const wholeReadCollector = createWholeReadCollector()
   const attributionCache = new Map<string, Attribution>()
-  const attributionFor = (rawSessionId: string): Attribution => {
-    const cached = attributionCache.get(rawSessionId)
-    if (cached !== undefined) return cached
-    const resolved = attributeSession(rawSessionId, attributionIndex, options.claudeDir)
-    attributionCache.set(rawSessionId, resolved)
+  const attributionFor = (rawSessionId: string, inProcessAgentId?: string): Attribution => {
+    const cacheKey = `${rawSessionId}\0${inProcessAgentId ?? ''}`
+    const cached = attributionCache.get(cacheKey)
+    if (cached !== undefined) {
+      return cached
+    }
+    const resolved = attributeSession(
+      rawSessionId,
+      attributionIndex,
+      options.claudeDir,
+      inProcessAgentId
+    )
+    attributionCache.set(cacheKey, resolved)
     return resolved
   }
   let malformedLines = 0
@@ -239,8 +258,7 @@ export const collectClaudeUsage = async (
 
   for (const file of files) {
     const project = projectOf(projectsDir, file)
-    const ownTranscript = !isSubagentTranscript(projectsDir, file)
-    const subagentType = ownTranscript ? undefined : readSubagentType(file)
+    const identity = transcriptIdentity(projectsDir, file)
 
     let lineNumber = 0
     const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
@@ -261,16 +279,23 @@ export const collectClaudeUsage = async (
           project.toLowerCase().includes(options.project.toLowerCase()))
       ) {
         wholeReadCollector.add(record, {
-          subagent: !ownTranscript,
+          subagent: !identity.ownTranscript,
           date: recordDate(record, options.utc),
+          ...(identity.inProcessAgentId === undefined
+            ? {}
+            : { inProcessAgentId: identity.inProcessAgentId }),
         })
       }
 
       const sessionName = parseSessionName(record)
-      if (sessionName !== undefined) sessionNames.set(sessionName.sessionId, sessionName.title)
+      if (sessionName !== undefined) {
+        sessionNames.set(sessionName.sessionId, sessionName.title)
+      }
 
       const teammate = parseTeammate(record)
-      if (teammate !== undefined) teammateAgents.set(teammate.sessionId, teammate.agentId)
+      if (teammate !== undefined) {
+        teammateAgents.set(teammate.sessionId, teammate.agentId)
+      }
 
       const spawnedAgent = parseSpawnedAgent(record)
       if (spawnedAgent !== undefined) {
@@ -302,8 +327,10 @@ export const collectClaudeUsage = async (
         }
       }
 
-      const response = parseUsageResponse(record, options.utc, ownTranscript, subagentType)
-      if (response === undefined) continue
+      const response = parseUsageResponse(record, options.utc, identity)
+      if (response === undefined) {
+        continue
+      }
       if (!scanAllProjects && !withinProjectScope(record, options.projectDirectory)) {
         recordsOutOfScope += 1
         continue
@@ -330,7 +357,7 @@ export const collectClaudeUsage = async (
     options.wholeReads === true
       ? summarizeWholeReads(
           wholeReadCollector.events(),
-          (sessionId) => attributionFor(sessionId).role,
+          (sessionId, inProcessAgentId) => attributionFor(sessionId, inProcessAgentId).role,
           (date) =>
             (options.since === undefined || date >= options.since) &&
             (options.until === undefined || date <= options.until)
@@ -344,10 +371,12 @@ export const collectClaudeUsage = async (
     .map((response) => attachSessionName(response, sessionNames.get(response.sessionId)))
     .map((response) => ({
       ...response,
-      // No rawSessionId means mergeDuplicate saw two candidate sessions disagree and dropped
-      // attribution (see the field's comment on UsageResponse) -- there is no session id left to
-      // attribute with, so this response contributes tokens but no role/ticket/project.
-      ...(response.rawSessionId === undefined ? {} : attributionFor(response.rawSessionId)),
+      // No rawSessionId means mergeDuplicate saw two candidates disagree on the session or on the
+      // in-process agent and dropped attribution (see mergeDuplicate) -- there is no session id
+      // left to attribute with, so this response contributes tokens but no role/ticket/project.
+      ...(response.rawSessionId === undefined
+        ? {}
+        : attributionFor(response.rawSessionId, response.inProcessAgentId)),
     }))
     .filter(
       ({ date, project }) =>
@@ -391,14 +420,18 @@ export const getScanRoots = (
   allProjects: boolean,
   stderr: Writer
 ): string[] => {
-  if (allProjects) return [projectsDir]
+  if (allProjects) {
+    return [projectsDir]
+  }
   const key = directoryToProjectKey(projectDirectory)
   const roots = readdirSync(projectsDir, { withFileTypes: true })
     .filter(
       (entry) => entry.isDirectory() && (entry.name === key || entry.name.startsWith(`${key}-`))
     )
     .map((entry) => join(projectsDir, entry.name))
-  if (roots.length === 0) stderr(`claude-usage: no Claude project found for ${projectDirectory}\n`)
+  if (roots.length === 0) {
+    stderr(`claude-usage: no Claude project found for ${projectDirectory}\n`)
+  }
   return roots
 }
 
@@ -418,7 +451,9 @@ const directoryToProjectKey = (directory: string): string => {
 // before relying on this. If it ever goes non-zero, this keep-by-default choice starts applying to a
 // real, non-trivial population instead of a theoretical shape, which is worth re-weighing.
 const withinProjectScope = (record: TranscriptRecord, projectDirectory: string): boolean => {
-  if (typeof record.cwd !== 'string') return true
+  if (typeof record.cwd !== 'string') {
+    return true
+  }
   return record.cwd === projectDirectory || record.cwd.startsWith(`${projectDirectory}/`)
 }
 
@@ -427,7 +462,9 @@ export const listTranscriptFiles = (root: string): string[] => {
   const directories = [root]
   while (directories.length > 0) {
     const directory = directories.pop()
-    if (directory === undefined) break
+    if (directory === undefined) {
+      break
+    }
     // readdirSync's withFileTypes returns each entry as a Dirent built from lstat semantics — it
     // describes the directory entry itself, not what a symlink resolves to — so entry.isDirectory()
     // is false for a symlink even when it points at a directory, including one pointing back at an
@@ -443,8 +480,11 @@ export const listTranscriptFiles = (root: string): string[] => {
     // grow stale.
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name)
-      if (entry.isDirectory()) directories.push(path)
-      else if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push(path)
+      if (entry.isDirectory()) {
+        directories.push(path)
+      } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        files.push(path)
+      }
     }
   }
   return files.sort()
@@ -470,18 +510,106 @@ const isSubagentTranscript = (projectsDir: string, file: string): boolean => {
 
 const SUBAGENT_TYPE_UNKNOWN = 'unknown'
 
-const readSubagentType = (transcriptFile: string): string => {
+// Claude Code's `taskKind` for an in-process teammate, which shares its lead's process and session
+// id and so writes its transcript under the lead's `subagents/` directory like an ordinary
+// sub-agent.
+const IN_PROCESS_TEAMMATE_TASK_KIND = 'in_process_teammate'
+
+// How far up `parentAgentId` links the ancestor walk goes before giving up. A walk that stops here
+// leaves the sub-agent attributed to the session, which is what happened before in-process
+// teammates were recognised at all.
+const MAX_SPAWN_CHAIN = 16
+
+type TranscriptIdentity = {
+  ownTranscript: boolean
+  subagentType?: string
+  inProcessAgentId?: string
+}
+
+type AgentMeta = {
+  agentType: string
+  inProcessTeammate: boolean
+  parentAgentId?: string
+}
+
+// Which session-level identity a transcript file's usage belongs to:
+//   - a session's own top-level transcript is its own;
+//   - an in-process teammate's transcript (meta `taskKind: in_process_teammate`) is the teammate's
+//     own, keyed by its agent id, the file stem after `agent-`;
+//   - a sub-agent whose `parentAgentId` chain reaches an in-process teammate is that teammate's
+//     sub-agent, the way a pane teammate's sub-agent belongs to the pane teammate's session;
+//   - every other sub-agent stays the session's, as before.
+const transcriptIdentity = (projectsDir: string, file: string): TranscriptIdentity => {
+  if (!isSubagentTranscript(projectsDir, file)) {
+    return { ownTranscript: true }
+  }
+
+  const meta = readAgentMeta(file)
+  if (meta.inProcessTeammate) {
+    return { ownTranscript: true, inProcessAgentId: agentIdOf(file) }
+  }
+
+  const teammate = inProcessTeammateAncestor(file, meta.parentAgentId)
+  return {
+    ownTranscript: false,
+    subagentType: meta.agentType,
+    ...(teammate === undefined ? {} : { inProcessAgentId: teammate }),
+  }
+}
+
+// A missing or unreadable meta file, invalid JSON, or a non-string or empty `agentType` all give
+// the sentinel 'unknown' type, and the transcript still keeps its tokens. A `parentAgentId` is kept
+// only when it is a plain file-name segment, since it names a sibling meta file.
+const readAgentMeta = (transcriptFile: string): AgentMeta => {
   const metaFile = transcriptFile.replace(/\.jsonl$/, '.meta.json')
 
+  let value: unknown
   try {
-    const parsed = JSON.parse(readFileSync(metaFile, 'utf8')) as { agentType?: unknown }
-
-    return typeof parsed.agentType === 'string' && parsed.agentType.length > 0
-      ? parsed.agentType
-      : SUBAGENT_TYPE_UNKNOWN
+    value = JSON.parse(readFileSync(metaFile, 'utf8'))
   } catch {
-    return SUBAGENT_TYPE_UNKNOWN
+    return { agentType: SUBAGENT_TYPE_UNKNOWN, inProcessTeammate: false }
   }
+  if (!isObject(value)) {
+    return { agentType: SUBAGENT_TYPE_UNKNOWN, inProcessTeammate: false }
+  }
+
+  const parentAgentId =
+    typeof value.parentAgentId === 'string' && AGENT_ID_SEGMENT.test(value.parentAgentId)
+      ? value.parentAgentId
+      : undefined
+  return {
+    agentType:
+      typeof value.agentType === 'string' && value.agentType.length > 0
+        ? value.agentType
+        : SUBAGENT_TYPE_UNKNOWN,
+    inProcessTeammate: value.taskKind === IN_PROCESS_TEAMMATE_TASK_KIND,
+    ...(parentAgentId === undefined ? {} : { parentAgentId }),
+  }
+}
+
+const AGENT_ID_SEGMENT = /^[A-Za-z0-9._-]+$/
+
+const agentIdOf = (transcriptFile: string): string =>
+  basename(transcriptFile, '.jsonl').replace(/^agent-/, '')
+
+// Follows `parentAgentId` through the sibling meta files to the nearest in-process teammate. A
+// parent whose meta file is missing ends the walk, as does a cycle or the chain limit.
+const inProcessTeammateAncestor = (
+  transcriptFile: string,
+  parentAgentId: string | undefined
+): string | undefined => {
+  const directory = dirname(transcriptFile)
+  const visited = new Set<string>()
+  let current = parentAgentId
+  while (current !== undefined && !visited.has(current) && visited.size < MAX_SPAWN_CHAIN) {
+    visited.add(current)
+    const meta = readAgentMeta(join(directory, `agent-${current}.jsonl`))
+    if (meta.inProcessTeammate) {
+      return current
+    }
+    current = meta.parentAgentId
+  }
+  return undefined
 }
 
 const parseSessionName = (
@@ -542,7 +670,9 @@ const attachParentSession = (
   ambiguousSpawnedAgents: ReadonlySet<string>
 ): UsageResponse => {
   const agentId = teammateAgents.get(response.sessionId)
-  if (agentId === undefined || ambiguousSpawnedAgents.has(agentId)) return response
+  if (agentId === undefined || ambiguousSpawnedAgents.has(agentId)) {
+    return response
+  }
   const parentSessionId = spawnedAgentParents.get(agentId)
   return parentSessionId === undefined ? response : { ...response, sessionId: parentSessionId }
 }
@@ -554,8 +684,7 @@ const attachSessionName = (response: UsageResponse, sessionName?: string): Usage
 const parseUsageResponse = (
   record: TranscriptRecord,
   utc: boolean,
-  ownTranscript: boolean,
-  subagentType: string | undefined
+  identity: TranscriptIdentity
 ): UsageResponse | undefined => {
   const usage = record.message?.usage
   const model = record.message?.model
@@ -564,7 +693,9 @@ const parseUsageResponse = (
   }
 
   const timestamp = new Date(record.timestamp)
-  if (Number.isNaN(timestamp.valueOf())) return undefined
+  if (Number.isNaN(timestamp.valueOf())) {
+    return undefined
+  }
 
   const sessionId = record.sessionId ?? record.session_id
   const resolvedSessionId = typeof sessionId === 'string' ? sessionId : 'unknown'
@@ -574,8 +705,11 @@ const parseUsageResponse = (
     sessionId: resolvedSessionId,
     rawSessionId: resolvedSessionId,
     model: typeof model === 'string' ? model : 'unknown',
-    ownTranscript,
-    ...(subagentType === undefined ? {} : { subagentType }),
+    ownTranscript: identity.ownTranscript,
+    ...(identity.subagentType === undefined ? {} : { subagentType: identity.subagentType }),
+    ...(identity.inProcessAgentId === undefined
+      ? {}
+      : { inProcessAgentId: identity.inProcessAgentId }),
     inputTokens: tokenCount(usage.input_tokens),
     outputTokens: tokenCount(usage.output_tokens),
     cacheCreationInputTokens: tokenCount(usage.cache_creation_input_tokens),
@@ -584,9 +718,15 @@ const parseUsageResponse = (
 }
 
 const getResponseKey = (record: TranscriptRecord, file: string, lineNumber: number): string => {
-  if (typeof record.requestId === 'string') return `request:${record.requestId}`
-  if (typeof record.message?.id === 'string') return `message:${record.message.id}`
-  if (typeof record.uuid === 'string') return `entry:${record.uuid}`
+  if (typeof record.requestId === 'string') {
+    return `request:${record.requestId}`
+  }
+  if (typeof record.message?.id === 'string') {
+    return `message:${record.message.id}`
+  }
+  if (typeof record.uuid === 'string') {
+    return `entry:${record.uuid}`
+  }
   return `line:${basename(file)}:${lineNumber}`
 }
 
@@ -625,8 +765,14 @@ const getResponseKey = (record: TranscriptRecord, file: string, lineNumber: numb
 // is dropped rather than carried over from whichever copy happened to be a sub-agent one. Otherwise
 // (both copies are sub-agent responses) it is guarded the same way model is -- agreement keeps the
 // value, disagreement falls back to 'unknown'.
+//
+// inProcessAgentId is part of who produced the response, the same as rawSessionId: an in-process
+// teammate's responses are written only to its own transcript, never to its lead's top-level one,
+// so two copies naming different agents (or one naming an agent and one naming none) are two
+// conflicting candidates. Attribution is dropped for both fields rather than handed to either.
 const mergeDuplicate = (previous: UsageResponse, current: UsageResponse): UsageResponse => {
   const ownTranscript = previous.ownTranscript || current.ownTranscript
+  const agentsAgree = previous.inProcessAgentId === current.inProcessAgentId
 
   return {
     ...current,
@@ -644,7 +790,10 @@ const mergeDuplicate = (previous: UsageResponse, current: UsageResponse): UsageR
     // comparison needs no parsing.
     date: previous.date < current.date ? previous.date : current.date,
     sessionId: unknownUnlessAgrees(previous.sessionId, current.sessionId),
-    rawSessionId: discardUnlessAgrees(previous.rawSessionId, current.rawSessionId),
+    rawSessionId: agentsAgree
+      ? discardUnlessAgrees(previous.rawSessionId, current.rawSessionId)
+      : undefined,
+    inProcessAgentId: agentsAgree ? current.inProcessAgentId : undefined,
     ownTranscript,
     model: unknownUnlessAgrees(previous.model, current.model),
     // `...current` above may already carry a subagentType (e.g. current itself is the sub-agent
