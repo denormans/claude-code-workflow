@@ -44,7 +44,9 @@ fi
 # Decided in Python, segment by segment, with the shared analyzer below. `|| RESULT=""`: a crash
 # falls open, as in the other guards that share it.
 if command -v python3 >/dev/null 2>&1; then
-  RESULT=$(python3 - "$ACTOR_ID" 2>/dev/null 3<<<"$COMMAND" <<'PY'
+  # Read outside the command substitution: macOS's /bin/bash 3.2 can't parse this heredoc inside
+  # $( ). read -d '' returns 1 at the heredoc's end, so its status is ignored.
+  IFS= read -r -d '' ANALYZER <<'PY' || true
 import os, sys
 # The command arrives on fd 3, not in argv: Linux refuses a single argument over 128 KiB.
 _command = os.fdopen(3, 'rb').read().decode('utf-8', 'surrogateescape')
@@ -962,7 +964,7 @@ for seg in segments:
         print(reason)
         sys.exit(0)
 PY
-) || RESULT=""
+  RESULT=$(python3 -c "$ANALYZER" "$ACTOR_ID" 2>/dev/null 3<<<"$COMMAND") || RESULT=""
 else
   RESULT=""
 fi

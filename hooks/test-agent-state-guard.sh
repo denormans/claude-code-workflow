@@ -66,7 +66,7 @@ expect() {
   input=$(jq -n --rawfile cmd "$TMP/command" --arg agent "$agent" --arg t "$TRANSCRIPT" \
     '{session_id: "s-1", transcript_path: $t, tool_name: "Bash", tool_input: {command: $cmd}}
      + (if $agent == "" then {} else {agent_id: $agent} end)')
-  printf '%s' "$input" | bash "$hook" >"$TMP/out" 2>"$TMP/err" || actual=$?
+  printf '%s' "$input" | "$hook" >"$TMP/out" 2>"$TMP/err" || actual=$?
   got=allowed
   if [[ "$actual" -eq 2 && ! -s "$TMP/out" ]] \
     && { [[ -z "$stderr_text" ]] || printf '%s\n' "$stderr_text" | cmp -s - "$TMP/err"; } \
