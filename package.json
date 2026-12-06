@@ -1,6 +1,6 @@
 {
   "name": "claude-workflow",
-  "version": "1.112.1",
+  "version": "1.112.2",
   "private": true,
   "license": "GPL-3.0-or-later",
   "type": "module",

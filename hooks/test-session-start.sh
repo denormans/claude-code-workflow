@@ -364,10 +364,28 @@ for mode in session subagent; do
   RCREAL=$?
   check "real hook, $mode mode: exit 0" "0" "$RCREAL"
   check_file "real hook, $mode mode: stderr empty" "$TMP_ROOT/empty.txt" "$TMP_ROOT/realerr-$mode.txt"
-  got="$(python3 -c '
+  # Session mode's context spans several parts (FLOW-492); the rules block is in one of them.
+  real_files=("$TMP_ROOT/real-$mode.txt")
+  if [[ "$mode" == "session" ]]; then
+    : >"$TMP_ROOT/realerr-session-rest.txt"
+    real_rcs=""
+    for n in 2 3 4; do
+      "$HOOK_SCRIPT" session "$n" >"$TMP_ROOT/real-$mode-$n.txt" 2>>"$TMP_ROOT/realerr-session-rest.txt"
+      real_rcs+="$? "
+      real_files+=("$TMP_ROOT/real-$mode-$n.txt")
+    done
+    check "real hook, session mode: parts 2-4 exit 0" "0 0 0 " "$real_rcs"
+    check_file "real hook, session mode: parts 2-4 stderr empty" "$TMP_ROOT/empty.txt" "$TMP_ROOT/realerr-session-rest.txt"
+  fi
+  got="$(python3 -I -c '
 import json, sys
-out = json.loads(sys.stdin.buffer.read().decode("utf-8"))["hookSpecificOutput"]
-print(out["hookEventName"], "<keep-it-simple>" in out["additionalContext"])' <"$TMP_ROOT/real-$mode.txt" 2>&1)"
+docs = []
+for path in sys.argv[1:]:
+    with open(path, "rb") as fh:
+        raw = fh.read().decode("utf-8")
+    if raw.strip():
+        docs.append(json.loads(raw)["hookSpecificOutput"])
+print(docs[0]["hookEventName"], any("<keep-it-simple>" in d["additionalContext"] for d in docs))' "${real_files[@]}" 2>&1)"
   check "real hook, $mode mode: valid JSON with the rules block" "$want_event True" "$got"
 done
 
@@ -426,6 +444,318 @@ CTX10C="$(extract_context <"$TMP_ROOT/out10c.txt")"
 check "sub-agent: one block, the rules only" "1" "$(printf '%s' "$CTX10C" | grep -c '<EXTREMELY_IMPORTANT>')"
 case "$CTX10C" in *"agent id"*) r=leaked ;; *) r=absent ;; esac
 check "sub-agent: not told an agent id" "absent" "$r"
+
+# --- Case 11: the context goes out in parts, each under the hook cap (FLOW-492) ----------------
+# Claude Code shows the model only a 2,000-character preview of a hook's additionalContext over
+# 10,000 characters, so hooks.json runs the hook once per part. ONLY_CASE narrows a run to one
+# sub-case (11a..11f).
+want_case() { [[ -z "${ONLY_CASE:-}" || "$ONLY_CASE" == "$1" ]]; }
+# part_len FILE: decoded additionalContext length.
+part_len() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], "rb") as fh:
+    print(len(json.loads(fh.read().decode("utf-8"))["hookSpecificOutput"]["additionalContext"]))' "$1"
+}
+# part_units FILE: decoded additionalContext length in UTF-16 code units, the larger of the two
+# lengths (code points, UTF-16 units) a cap could count for text outside the BMP.
+part_units() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], "rb") as fh:
+    text = json.loads(fh.read().decode("utf-8"))["hookSpecificOutput"]["additionalContext"]
+print(len(text.encode("utf-16-le")) // 2)' "$1"
+}
+# part_body FILE: the decoded context without the part header, no trailing newline added.
+part_body() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], "rb") as fh:
+    c = json.loads(fh.read().decode("utf-8"))["hookSpecificOutput"]["additionalContext"]
+if c.startswith("Workflow rules, part"):
+    c = c.split("\n\n", 1)[1] if "\n\n" in c else ""
+sys.stdout.write(c)' "$1"
+}
+# part_context FILE: the whole decoded context.
+part_context() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], "rb") as fh:
+    sys.stdout.write(json.loads(fh.read().decode("utf-8"))["hookSpecificOutput"]["additionalContext"])' "$1"
+}
+# part_shape FILE: event | top-level keys | hookSpecificOutput keys | the part header, whole, or -.
+part_shape() {
+  python3 -I -c '
+import json, sys
+with open(sys.argv[1], "rb") as fh:
+    doc = json.loads(fh.read().decode("utf-8"))
+c = doc["hookSpecificOutput"]["additionalContext"]
+header = c.split("\n\n", 1)[0] if c.startswith("Workflow rules, part") else "-"
+print("|".join([doc["hookSpecificOutput"]["hookEventName"], ",".join(sorted(doc)),
+                ",".join(sorted(doc["hookSpecificOutput"])), header]))' "$1"
+}
+# join_parts FILE...: the bodies of the non-empty parts, a newline between them.
+join_parts() {
+  python3 -I -c '
+import json, sys
+out = []
+for path in sys.argv[1:]:
+    with open(path, "rb") as fh:
+        raw = fh.read().decode("utf-8")
+    if not raw.strip():
+        continue
+    c = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+    if c.startswith("Workflow rules, part"):
+        c = c.split("\n\n", 1)[1]
+    out.append(c)
+sys.stdout.buffer.write("\n".join(out).encode("utf-8"))' "$@"
+}
+# header_of K N: the header of part K of N, one part per run.
+header_of() { printf 'Workflow rules, part %d of %d. Read all %d parts as one text, in order.' "$1" "$2" "$2"; }
+# run_parts ROOT MODE FIRST LAST PREFIX: runs the hook for each part into PREFIX-N.txt (stdout),
+# PREFIX-N.err (stderr) and PREFIX-N.rc (exit status). PARTS_VERSION_CLI and PARTS_LOCALE override
+# the version stub and the locale.
+run_parts() {
+  local root="$1" mode="$2" first="$3" last="$4" prefix="$5" n
+  for n in $(seq "$first" "$last"); do
+    LC_ALL="${PARTS_LOCALE:-${LC_ALL:-}}" CLAUDE_CODE_EXECPATH="${PARTS_VERSION_CLI:-$VERSION_STUB}" \
+      "$root/hooks/session-start.sh" "$mode" "$n" </dev/null >"$prefix-$n.txt" 2>"$prefix-$n.err"
+    printf '%s\n' "$?" >"$prefix-$n.rc"
+  done
+  return 0
+}
+# check_runs LABEL PREFIX FIRST LAST: every run exited 0 with nothing on stderr.
+check_runs() {
+  local label="$1" prefix="$2" first="$3" last="$4" n rcs="" want=""
+  : >"$prefix-all.err"
+  for n in $(seq "$first" "$last"); do
+    rcs+="$(cat "$prefix-$n.rc") "
+    want+="0 "
+    cat "$prefix-$n.err" >>"$prefix-all.err"
+  done
+  check "$label: every run exits 0" "$want" "$rcs"
+  check_file "$label: stderr is empty on every run" "$TMP_ROOT/empty.txt" "$prefix-all.err"
+}
+# check_shapes LABEL PREFIX N: parts 1..4 of an N-part context have the exact event, keys and header;
+# a part past the end prints nothing.
+check_shapes() {
+  local label="$1" prefix="$2" total="$3" k want got
+  for k in 1 2 3 4; do
+    if (( k > total )); then
+      check_file "$label: part $k prints nothing" "$TMP_ROOT/empty.txt" "$prefix-$k.txt"
+      continue
+    fi
+    want="SessionStart|hookSpecificOutput|additionalContext,hookEventName|-"
+    (( total > 1 )) && want="SessionStart|hookSpecificOutput|additionalContext,hookEventName|$(header_of "$k" "$total")"
+    got="$(part_shape "$prefix-$k.txt")"
+    check "$label: part $k event, keys and header" "$want" "$got"
+  done
+}
+# count_parts PREFIX: how many of parts 1..4 printed anything.
+count_parts() {
+  local n count=0
+  for n in 1 2 3 4; do
+    [[ -s "$1-$n.txt" ]] && count=$((count + 1))
+  done
+  printf '%s' "$count"
+}
+# Prints a UTF-8 locale this host lists, by the name `locale -a` gives it (macOS spells it
+# C.UTF-8, glibc C.utf8): C.UTF-8 or en_US.UTF-8 if listed, else any name ending in .utf-8 or .utf8.
+# Under it bash counts characters, so a hook that measured the caller's locale would split differently
+# than under C. Fails when the host lists none.
+utf8_locale() {
+  local candidate listed name lower
+  listed="$(locale -a 2>/dev/null)"
+  for candidate in c.utf-8 c.utf8 en_us.utf-8 en_us.utf8 ""; do
+    while IFS= read -r name; do
+      lower="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
+      if [[ -n "$candidate" && "$lower" == "$candidate" ]] || [[ -z "$candidate" && ( "$lower" == *.utf-8 || "$lower" == *.utf8 ) ]]; then
+        printf '%s' "$name"
+        return 0
+      fi
+    done <<<"$listed"
+  done
+  return 1
+}
+
+REAL_ROOT="$(cd "$(dirname "$HOOK_SCRIPT")/.." && pwd)"
+if want_case 11a; then
+  if UTF8_LOCALE="$(utf8_locale)"; then r=yes; else r=no; UTF8_LOCALE=""; fi
+  check "11a shipped files: a UTF-8 locale is available on this host" "yes" "$r"
+  PARTS_LOCALE="$UTF8_LOCALE" run_parts "$REAL_ROOT" session 1 5 "$TMP_ROOT/p11a"
+  check_runs "11a shipped files" "$TMP_ROOT/p11a" 1 5
+  count="$(count_parts "$TMP_ROOT/p11a")"
+  check_shapes "11a shipped files" "$TMP_ROOT/p11a" "$count"
+  check_file "11a shipped files: part 5 prints nothing" "$TMP_ROOT/empty.txt" "$TMP_ROOT/p11a-5.txt"
+  # The split does not depend on the caller's locale: every part is the same bytes under C.
+  PARTS_LOCALE=C run_parts "$REAL_ROOT" session 1 5 "$TMP_ROOT/p11a-c"
+  for n in 1 2 3 4 5; do
+    check_file "11a shipped files: part $n is the same under the C locale" "$TMP_ROOT/p11a-$n.txt" "$TMP_ROOT/p11a-c-$n.txt"
+  done
+  maxlen=0
+  for n in 1 2 3 4; do
+    [[ -s "$TMP_ROOT/p11a-$n.txt" ]] || continue
+    len="$(part_len "$TMP_ROOT/p11a-$n.txt")"
+    (( len > maxlen )) && maxlen=$len
+  done
+  check "11a shipped files: no part over 9,500 characters" "ok" "$([[ "$maxlen" -gt 0 && "$maxlen" -le 9500 ]] && echo ok || echo "$maxlen")"
+  join_parts "$TMP_ROOT"/p11a-{1,2,3,4}.txt >"$TMP_ROOT/joined11a.txt"
+  check "11a shipped files: joined parts hold each file verbatim" "ok" "$(python3 -I -c '
+import sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    joined = fh.read()
+root = sys.argv[2] + "/skills/workflow-guide/"
+missing = []
+for name in ("contract.md", "output-style.md", "keep-it-simple.md"):
+    with open(root + name, encoding="utf-8") as fh:
+        if fh.read().rstrip("\n") not in joined:
+            missing.append(name)
+print("ok" if not missing else missing)' "$TMP_ROOT/joined11a.txt" "$REAL_ROOT")"
+fi
+
+if want_case 11b; then
+  ROOT11B="$TMP_ROOT/split-exact"
+  X="$(printf 'x%.0s' $(seq 1 2990))"
+  CONTRACT11B=""
+  for n in 1 2 3 4 5 6; do
+    CONTRACT11B+="${CONTRACT11B:+$'\n\n'}$n. RULE_$n $X"
+  done
+  make_root "$ROOT11B" "$CONTRACT11B" "STYLE_MARKER_11B" "RULES_MARKER_11B"
+  run_parts "$ROOT11B" session 1 4 "$TMP_ROOT/p11b"
+  check_runs "11b exact split" "$TMP_ROOT/p11b" 1 4
+  # Six rules of about 3,000 characters, two to a part, plus the style and rules blocks: three parts.
+  check_shapes "11b exact split" "$TMP_ROOT/p11b" 3
+  starts_with_x=no
+  for n in 1 2 3; do
+    [[ "$(part_body "$TMP_ROOT/p11b-$n.txt" | head -c 1)" == x ]] && starts_with_x=yes
+  done
+  join_parts "$TMP_ROOT"/p11b-{1,2,3,4}.txt >"$TMP_ROOT/joined11b.txt"
+  raw11b="$(block_contract "$CONTRACT11B")"$'\n\n'"$(block_style STYLE_MARKER_11B)"$'\n\n'"$(block_rules RULES_MARKER_11B)"
+  printf '%s' "${raw11b//\\n/$'\n'}" >"$TMP_ROOT/want11b.txt"
+  check_file "11b exact split: the parts joined are the raw context" "$TMP_ROOT/want11b.txt" "$TMP_ROOT/joined11b.txt"
+  check "11b exact split: no part starts mid-rule" "no" "$starts_with_x"
+fi
+
+if want_case 11c; then
+  # More than four parts' worth of rules: part 4 names the files to read, and nothing is written.
+  Y="$(printf 'y%.0s' $(seq 1 1000))"
+  BIG11C=""
+  for n in $(seq 1 50); do
+    BIG11C+="${BIG11C:+$'\n\n'}${n}P$Y"
+  done
+  DATA11C="$TMP_ROOT/data11c"
+  TMPDIR11C="$TMP_ROOT/tmpdir11c"
+  mkdir -p "$DATA11C" "$TMPDIR11C"
+  ROOT11C="$TMP_ROOT/split-overflow"
+  make_root "$ROOT11C" "$BIG11C" "STYLE_MARKER_11C" "RULES_MARKER_11C"
+  CLAUDE_PLUGIN_DATA="$DATA11C" TMPDIR="$TMPDIR11C" run_parts "$ROOT11C" session 1 4 "$TMP_ROOT/p11c"
+  check_runs "11c overflow" "$TMP_ROOT/p11c" 1 4
+  for k in 1 2 3; do
+    check "11c overflow: part $k event, keys and header" \
+      "SessionStart|hookSpecificOutput|additionalContext,hookEventName|$(header_of "$k" 4)" "$(part_shape "$TMP_ROOT/p11c-$k.txt")"
+  done
+  WG11C="$ROOT11C/skills/workflow-guide"
+  check "11c overflow: part 4 event, keys and the whole message" \
+    "SessionStart|hookSpecificOutput|additionalContext,hookEventName|Workflow rules, part 4 of 4. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: $WG11C/contract.md, $WG11C/output-style.md, $WG11C/keep-it-simple.md." \
+    "$(part_shape "$TMP_ROOT/p11c-4.txt")"
+  maxlen=0
+  for n in 1 2 3; do
+    len="$(part_len "$TMP_ROOT/p11c-$n.txt")"
+    (( len > maxlen )) && maxlen=$len
+  done
+  check "11c overflow: parts 1-3 are at most 9,500 characters" "ok" "$([[ "$maxlen" -gt 0 && "$maxlen" -le 9500 ]] && echo ok || echo "$maxlen")"
+  check "11c overflow: the hook wrote no file" "" "$(find "$DATA11C" "$TMPDIR11C" -type f)"
+
+  # Text that comes from no file survives the overflow: the version warning in session mode.
+  STUB11C="$TMP_ROOT/claude-stub-old-11c"
+  printf '#!/bin/bash\necho "2.1.100 (Claude Code)"\n' >"$STUB11C"
+  chmod +x "$STUB11C"
+  PARTS_VERSION_CLI="$STUB11C" run_parts "$ROOT11C" session 4 4 "$TMP_ROOT/p11c-warn"
+  check_runs "11c overflow, version warning" "$TMP_ROOT/p11c-warn" 4 4
+  check "11c overflow: part 4 carries the version warning after the file list" \
+    "Workflow rules, part 4 of 4. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: $WG11C/contract.md, $WG11C/output-style.md, $WG11C/keep-it-simple.md.
+
+This workflow plugin needs Claude Code 2.1.290 or newer, and this session runs 2.1.100. Until Claude Code is updated, a released board answer will not wake this session: check the board yourself with \`dashboard answers\`." \
+    "$(part_context "$TMP_ROOT/p11c-warn-4.txt")"
+
+  # Subagent mode names only the file it injects.
+  ROOT11C2="$TMP_ROOT/split-overflow-subagent"
+  make_root "$ROOT11C2" "-" "-" "$BIG11C"
+  cp -R "$REAL_ROOT/hooks/lib" "$ROOT11C2/hooks/lib"
+  run_parts "$ROOT11C2" subagent 4 4 "$TMP_ROOT/p11c-sub"
+  check_runs "11c overflow, subagent" "$TMP_ROOT/p11c-sub" 4 4
+  check "11c overflow: subagent part 4 names only the rules file" \
+    "SubagentStart|hookSpecificOutput|additionalContext,hookEventName|Workflow rules, part 4 of 4. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: $ROOT11C2/skills/workflow-guide/keep-it-simple.md." \
+    "$(part_shape "$TMP_ROOT/p11c-sub-4.txt")"
+  # An in-process teammate's agent id block is in no file either, so it survives the overflow.
+  start_payload aimpl-0123456789abcdef | "$ROOT11C2/hooks/session-start.sh" subagent 4 >"$TMP_ROOT/p11c-id-4.txt" 2>"$TMP_ROOT/p11c-id-4.err"
+  printf '%s\n' "$?" >"$TMP_ROOT/p11c-id-4.rc"
+  check_runs "11c overflow, agent id" "$TMP_ROOT/p11c-id" 4 4
+  check "11c overflow: subagent part 4 carries the agent id block after the file list" \
+    "Workflow rules, part 4 of 4. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: $ROOT11C2/skills/workflow-guide/keep-it-simple.md.
+
+$EXPECTED_BLOCK10" \
+    "$(part_context "$TMP_ROOT/p11c-id-4.txt")"
+fi
+
+if want_case 11d; then
+  STUB11D="$TMP_ROOT/claude-stub-old-11d"
+  printf '#!/bin/bash\necho "2.1.100 (Claude Code)"\n' >"$STUB11D"
+  chmod +x "$STUB11D"
+  PARTS_VERSION_CLI="$STUB11D" run_parts "$REAL_ROOT" session 1 5 "$TMP_ROOT/p11d"
+  check_runs "11d systemMessage" "$TMP_ROOT/p11d" 1 5
+  has_system_message <"$TMP_ROOT/p11d-1.txt"; check "11d systemMessage: part 1 has it" "0" "$?"
+  has_system_message <"$TMP_ROOT/p11d-2.txt"; check "11d systemMessage: part 2 does not" "1" "$?"
+  check "11d systemMessage: part 1 keys" \
+    "SessionStart|hookSpecificOutput,systemMessage|additionalContext,hookEventName|$(header_of 1 "$(count_parts "$TMP_ROOT/p11d")")" \
+    "$(part_shape "$TMP_ROOT/p11d-1.txt")"
+fi
+
+if want_case 11e; then
+  for arg in 0 x 01 -1; do
+    CLAUDE_CODE_EXECPATH="$VERSION_STUB" "$HOOK_SCRIPT" session "$arg" >"$TMP_ROOT/out11e.txt" 2>"$TMP_ROOT/err11e.txt"
+    check "11e bad part '$arg': exit 1" "1" "$?"
+    check_file "11e bad part '$arg': stdout empty" "$TMP_ROOT/empty.txt" "$TMP_ROOT/out11e.txt"
+    printf "session-start hook: part must be a positive integer, got '%s'\n" "$arg" >"$TMP_ROOT/want11e.txt"
+    check_file "11e bad part '$arg': stderr is exactly the message" "$TMP_ROOT/want11e.txt" "$TMP_ROOT/err11e.txt"
+  done
+  CLAUDE_CODE_EXECPATH="$VERSION_STUB" "$HOOK_SCRIPT" session >"$TMP_ROOT/bare11e.txt" 2>"$TMP_ROOT/bare11e.err"
+  check "11e bare call: exit 0" "0" "$?"
+  CLAUDE_CODE_EXECPATH="$VERSION_STUB" "$HOOK_SCRIPT" session "" >"$TMP_ROOT/empty-arg11e.txt" 2>"$TMP_ROOT/empty-arg11e.err"
+  check "11e empty part: exit 0" "0" "$?"
+  check_file "11e empty part: stdout is part 1's" "$TMP_ROOT/bare11e.txt" "$TMP_ROOT/empty-arg11e.txt"
+  check_file "11e empty part: stderr empty" "$TMP_ROOT/empty.txt" "$TMP_ROOT/empty-arg11e.err"
+  check_file "11e bare call: stderr empty" "$TMP_ROOT/empty.txt" "$TMP_ROOT/bare11e.err"
+fi
+
+if want_case 11f; then
+  # Each supplementary-plane character is one code point, four bytes and two UTF-16 units. Twelve
+  # lines of 500 of them hold fewer characters than the part limit, so a hook counting characters
+  # would keep them in one part, but more than 10,000 UTF-16 units, so that part would be over.
+  ROOT11F="$TMP_ROOT/split-emoji"
+  EMOJI11F="$(printf '\xf0\x9f\x98\x80%.0s' $(seq 1 500))"
+  CONTRACT11F=""
+  for n in $(seq 1 12); do
+    CONTRACT11F+="${CONTRACT11F:+$'\n\n'}${n}P $EMOJI11F"
+  done
+  make_root "$ROOT11F" "$CONTRACT11F" "STYLE_MARKER_11F" "RULES_MARKER_11F"
+  if UTF8_LOCALE="$(utf8_locale)"; then r=yes; else r=no; UTF8_LOCALE=""; fi
+  check "11f supplementary plane: a UTF-8 locale is available on this host" "yes" "$r"
+  PARTS_LOCALE="$UTF8_LOCALE" run_parts "$ROOT11F" session 1 5 "$TMP_ROOT/p11f"
+  check_runs "11f supplementary plane" "$TMP_ROOT/p11f" 1 5
+  maxunits=0
+  for n in 1 2 3 4; do
+    [[ -s "$TMP_ROOT/p11f-$n.txt" ]] || continue
+    units="$(part_units "$TMP_ROOT/p11f-$n.txt")"
+    (( units > maxunits )) && maxunits=$units
+  done
+  check "11f supplementary plane: no part over 10,000 UTF-16 units" "ok" "$([[ "$maxunits" -gt 0 && "$maxunits" -le 10000 ]] && echo ok || echo "$maxunits")"
+  check_file "11f supplementary plane: part 5 prints nothing" "$TMP_ROOT/empty.txt" "$TMP_ROOT/p11f-5.txt"
+  join_parts "$TMP_ROOT"/p11f-{1,2,3,4}.txt >"$TMP_ROOT/joined11f.txt"
+  raw11f="$(block_contract "$CONTRACT11F")"$'\n\n'"$(block_style STYLE_MARKER_11F)"$'\n\n'"$(block_rules RULES_MARKER_11F)"
+  printf '%s' "${raw11f//\\n/$'\n'}" >"$TMP_ROOT/want11f.txt"
+  check_file "11f supplementary plane: the parts joined are the raw context" "$TMP_ROOT/want11f.txt" "$TMP_ROOT/joined11f.txt"
+fi
 
 # --- Summary ---------------------------------------------------------------
 echo

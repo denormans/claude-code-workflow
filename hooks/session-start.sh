@@ -5,12 +5,20 @@
 # Run as `session-start.sh subagent` (the SubagentStart registration) it injects only the
 # keep-it-simple rules: a plain subagent never acts on the board contract and never writes a reply
 # to the user, so the contract and the output style are not its to carry.
+#
+# hooks.json runs this once per part: `session-start.sh session 2` emits part 2 (see PART_LIMIT).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 mode="${1:-session}"
+# A bare `session-start.sh` is part 1.
+part="${2:-1}"
+if [[ ! "$part" =~ ^[1-9][0-9]*$ ]]; then
+    echo "session-start hook: part must be a positive integer, got '${part}'" >&2
+    exit 1
+fi
 
 if [[ "$mode" != "subagent" ]]; then
     if ! workflow_guide_content="$(cat "${PLUGIN_ROOT}/skills/workflow-guide/contract.md" 2>/dev/null)" \
@@ -91,13 +99,101 @@ escape_for_json() {
     printf '%s' "$input"
 }
 
+# Claude Code saves any one hook's additionalContext over 10,000 characters to a file and shows the
+# model only a 2,000-character preview of it (FLOW-492). So the context goes out in parts, one per
+# run of this hook. Every part is at most PART_LIMIT bytes, except that any line longer than
+# PART_LIMIT gets a part of its own. Bytes are never fewer than code points or UTF-16 units, so a
+# part of at most PART_LIMIT bytes fits the cap however the cap counts, and bytes do not depend on
+# the caller's locale. 9,000 leaves room for a part's header.
+PART_LIMIT=9000
+# The number of runs hooks.json registers per event.
+MAX_PARTS=4
+# The agent id block or the version warning: context that no file the overflow message names can
+# supply. On overflow it is appended to the last part's message.
+extras=""
+
+# Splits $1 into PARTS. A part ends only before a line that starts a unit: a blank line, a block's
+# opening tag, a numbered rule or a heading. So no part starts mid-rule. A unit longer than
+# PART_LIMIT is split between lines. Joining PARTS with newlines gives back $1 exactly. The one
+# ceiling: a single line longer than PART_LIMIT stays whole in a part of its own, over the limit.
+# Sizes are bytes: the C locale makes ${#...} count them.
+split_context() {
+    local LC_ALL=C
+    local line unit="" current=""
+    local -a units=()
+    PARTS=()
+    while IFS= read -r line; do
+        if [[ -n "$unit" && ( -z "$line" || "$line" == "<EXTREMELY_IMPORTANT>" || "$line" =~ ^[0-9]+\.\  || "$line" == \#* ) ]]; then
+            units+=("$unit")
+            unit=""
+        fi
+        unit+="${line}"$'\n'
+    done <<<"$1"
+    [[ -n "$unit" ]] && units+=("$unit")
+
+    for unit in "${units[@]}"; do
+        if (( ${#unit} > PART_LIMIT )); then
+            while IFS= read -r line; do
+                if [[ -n "$current" ]] && (( ${#current} + ${#line} + 1 > PART_LIMIT )); then
+                    PARTS+=("${current%$'\n'}")
+                    current=""
+                fi
+                current+="${line}"$'\n'
+            done <<<"${unit%$'\n'}"
+            continue
+        fi
+        if [[ -n "$current" ]] && (( ${#current} + ${#unit} > PART_LIMIT )); then
+            PARTS+=("${current%$'\n'}")
+            current=""
+        fi
+        current+="$unit"
+    done
+    [[ -n "$current" ]] && PARTS+=("${current%$'\n'}")
+}
+
+# Sets TEXT to part $1 of PARTS, with a header when there is more than one part, and to nothing for a
+# part past the end. If there are more parts than hooks.json runs, part MAX_PARTS names the files to
+# read in full and then carries extras. TEXT, not a $(...) capture, which would strip a part's
+# trailing newlines.
+part_text() {
+    local k="$1" n="${#PARTS[@]}" total
+    TEXT=""
+    (( k > n || k > MAX_PARTS )) && return 0
+    if (( n == 1 )); then
+        printf -v TEXT "%s" "${PARTS[0]}"
+        return 0
+    fi
+    if (( n > MAX_PARTS && k == MAX_PARTS )); then
+        printf -v TEXT 'Workflow rules, part %d of %d. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: %s.' \
+            "$k" "$MAX_PARTS" "$(overflow_files)"
+        [[ -n "$extras" ]] && TEXT+=$'\n\n'"$extras"
+        return 0
+    fi
+    total=$(( n < MAX_PARTS ? n : MAX_PARTS ))
+    printf -v TEXT 'Workflow rules, part %d of %d. Read all %d parts as one text, in order.\n\n%s' \
+        "$k" "$total" "$total" "${PARTS[$((k - 1))]}"
+}
+
+# Prints, comma separated, the absolute path of each file this run put into the context.
+overflow_files() {
+    local dir="${PLUGIN_ROOT}/skills/workflow-guide" out="" file
+    local -a files=()
+    [[ "$mode" != "subagent" ]] && files+=("${dir}/contract.md")
+    [[ "$mode" != "subagent" && -n "$output_style_content" ]] && files+=("${dir}/output-style.md")
+    [[ -n "$keep_it_simple_content" ]] && files+=("${dir}/keep-it-simple.md")
+    for file in "${files[@]}"; do
+        out+="${out:+, }${file}"
+    done
+    printf '%s' "$out"
+}
+
 # An in-process teammate shares its lead's session id, so the commands that record its own state
 # need its agent id (FLOW-484). An agent that can't be identified is told too, since the edit gate
 # checks it the same way. The text is the same on every run for one agent: Claude Code adds
 # SubagentStart context again only when the agent's context no longer holds it. Prints nothing for
 # the main agent, an ordinary sub-agent, or when jq or the helper is missing.
 agent_id_block() {
-    local input actor_lib text escaped
+    local input actor_lib text
     actor_lib="${SCRIPT_DIR}/lib/actor.sh"
 
     command -v jq >/dev/null 2>&1 || return 0
@@ -113,30 +209,32 @@ agent_id_block() {
     text="Your agent id is ${ACTOR_ID}. You share your team lead's session, so record your own workflow entry with it, before your first file edit:
   workflow-state record-entry --phase <phase> --key \"<TICKET-ID>\" --agent \"${ACTOR_ID}\"
 Never run workflow-state bypass, or a dashboard session command other than status, key or heartbeat: they change your team lead's state."
-    escaped=$(escape_for_json "$text")
 
-    # The same literal \n separators as keep_it_simple_block: this hook writes its JSON by hand.
-    printf '%s' "<EXTREMELY_IMPORTANT>\n${escaped}\n</EXTREMELY_IMPORTANT>"
+    printf '%s' "<EXTREMELY_IMPORTANT>"$'\n'"${text}"$'\n'"</EXTREMELY_IMPORTANT>"
 }
 
 keep_it_simple_block=""
 if [[ -n "$keep_it_simple_content" ]]; then
-    keep_it_simple_escaped=$(escape_for_json "$keep_it_simple_content")
-    keep_it_simple_block="<EXTREMELY_IMPORTANT>\nHow you build, on every task:\n\n${keep_it_simple_escaped}\n</EXTREMELY_IMPORTANT>"
+    keep_it_simple_block="<EXTREMELY_IMPORTANT>"$'\n'"How you build, on every task:"$'\n\n'"${keep_it_simple_content}"$'\n'"</EXTREMELY_IMPORTANT>"
 fi
 
 if [[ "$mode" == "subagent" ]]; then
-    subagent_context="$keep_it_simple_block"
+    context="$keep_it_simple_block"
     agent_block=$(agent_id_block)
     if [[ -n "$agent_block" ]]; then
-        subagent_context+="${subagent_context:+\n\n}${agent_block}"
+        context+="${context:+$'\n\n'}${agent_block}"
+        extras="$agent_block"
     fi
-    [[ -z "$subagent_context" ]] && exit 0
+    [[ -z "$context" ]] && exit 0
+    split_context "$context"
+    part_text "$part"
+    [[ -z "$TEXT" ]] && exit 0
+    escaped=$(escape_for_json "$TEXT")
     cat <<EOF
 {
   "hookSpecificOutput": {
     "hookEventName": "SubagentStart",
-    "additionalContext": "${subagent_context}"
+    "additionalContext": "${escaped}"
   }
 }
 EOF
@@ -156,32 +254,36 @@ if running_version="$("${CLAUDE_CODE_EXECPATH:-claude}" --version 2>/dev/null)";
     fi
 fi
 
-workflow_guide_escaped=$(escape_for_json "$workflow_guide_content")
-
-additional_context="<EXTREMELY_IMPORTANT>\nBEFORE responding to any request, obey this contract:\n\n${workflow_guide_escaped}\n</EXTREMELY_IMPORTANT>"
+context="<EXTREMELY_IMPORTANT>"$'\n'"BEFORE responding to any request, obey this contract:"$'\n\n'"${workflow_guide_content}"$'\n'"</EXTREMELY_IMPORTANT>"
 
 if [[ -n "$output_style_content" ]]; then
-    output_style_escaped=$(escape_for_json "$output_style_content")
-    additional_context+="\n\n<EXTREMELY_IMPORTANT>\nThis is how you write to the user, on every reply:\n\n${output_style_escaped}\n</EXTREMELY_IMPORTANT>"
+    context+=$'\n\n'"<EXTREMELY_IMPORTANT>"$'\n'"This is how you write to the user, on every reply:"$'\n\n'"${output_style_content}"$'\n'"</EXTREMELY_IMPORTANT>"
 fi
 
 if [[ -n "$keep_it_simple_block" ]]; then
-    additional_context+="\n\n${keep_it_simple_block}"
+    context+=$'\n\n'"${keep_it_simple_block}"
 fi
 
 system_message_line=""
 if [[ -n "$version_warning" ]]; then
     version_warning_escaped=$(escape_for_json "$version_warning")
-    additional_context+="\n\n${version_warning_escaped}"
-    system_message_line="  \"systemMessage\": \"${version_warning_escaped}\","
+    context+=$'\n\n'"${version_warning}"
+    extras="$version_warning"
+    # Part 1 only, so the warning shows once.
+    [[ "$part" == 1 ]] && system_message_line="  \"systemMessage\": \"${version_warning_escaped}\","
 fi
+
+split_context "$context"
+part_text "$part"
+[[ -z "$TEXT" ]] && exit 0
+escaped=$(escape_for_json "$TEXT")
 
 cat <<EOF
 {
 ${system_message_line}
   "hookSpecificOutput": {
     "hookEventName": "SessionStart",
-    "additionalContext": "${additional_context}"
+    "additionalContext": "${escaped}"
   }
 }
 EOF
