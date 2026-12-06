@@ -1,5 +1,6 @@
-import type { ToolCallResult } from 'claude-code'
+import type { AgentInfo, SessionSendResult, ToolCallResult } from 'claude-code'
 import { test, expect, mock, type TestBody } from 'claude-code/testing'
+import { parseAgentRuns } from './wake.js'
 
 declare const setTimeout: (handler: (value: unknown) => void, ms: number) => unknown
 
@@ -18,6 +19,10 @@ test('wakes once per released answer, and only once a check reports it', async (
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.id', () => answer('sess-1'))
   on('process.run', ($, e) => {
+    if (e.argv[1] === 'agent-runs') {
+      return answer({ exitCode: 0, stdout: '[]', stderr: '' })
+    }
+
     argvs.push([...e.argv])
     return answer({ exitCode: 0, stdout, stderr: '' })
   })
@@ -139,7 +144,11 @@ test('a death line is delivered when a turn runs during the check; its answers w
   on('session.id', () => answer('sess-1'))
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
-  on('process.run', async () => {
+  on('process.run', async (_$, e) => {
+    if (e.argv[1] === 'agent-runs') {
+      return answer({ exitCode: 0, stdout: '[]', stderr: '' })
+    }
+
     if (isFirst) {
       isFirst = false
       await $.turn.start({ text: 'hi', turnId: 't1' })
@@ -1594,4 +1603,245 @@ test('a session switch sends the same team again', async ($, on) => {
 
   expect(team.syncs.length).toBe(2)
   expect(team.sessions).toEqual(['sess-1', 'sess-2'])
+})
+
+// Wires a tick that lists `control.listed` for `mailbox agent-runs`, records each `$.session.send`
+// in `sends` and each `--notified` call in `notified`, and answers a send with `control.send()`.
+const wireRuns = (on: Parameters<TestBody>[1]) => {
+  const sends: { to: unknown; text: string }[] = []
+  const notified: string[] = []
+  const control = {
+    listed: '[]',
+    listExit: 0,
+    send: (): SessionSendResult | Promise<SessionSendResult> => ({ isDelivered: true }),
+    agents: [listedTeammate('idle')],
+    holdSync: false,
+    held: [] as (() => void)[],
+  }
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.id', () => answer('sess-1'))
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('agent.list', () => answerAgents(control.agents))
+  on('process.run', async (_$, e) => {
+    if (e.argv[2] === 'teammates-sync' && control.holdSync) {
+      await new Promise<void>((resolve) => control.held.push(resolve))
+    }
+
+    if (e.argv[1] === 'agent-runs' && e.argv[4] === '--notified') {
+      notified.push(String(e.argv[5]))
+      return answer({ exitCode: 0, stdout: '{"marked":true}', stderr: '' })
+    }
+
+    if (e.argv[1] === 'agent-runs') {
+      return answer({ exitCode: control.listExit, stdout: control.listed, stderr: '' })
+    }
+
+    return answer({ exitCode: 0, stdout: '', stderr: '' })
+  })
+  on('session.send', async (_$, e) => {
+    sends.push({ to: e.to, text: e.text })
+    return control.send()
+  })
+  return { sends, notified, control }
+}
+
+const RUN_ID = 'run-1'
+const TEAMMATE_ID = 'aimpl-0123456789abcdef'
+
+// What `$.agent.list` is declared to return, so a misspelled field fails typecheck.
+const listedTeammate = (status: AgentInfo['status']): AgentInfo => ({
+  id: TEAMMATE_ID,
+  name: 'impl',
+  kind: 'in_process_teammate',
+  status,
+  type: 'workflow:implementer',
+  description: 'impl',
+  teammateId: 'impl@session-x',
+  taskStatus: 'running',
+  label: 'impl',
+  startTime: 0,
+  cwd: '/tmp',
+  tokenCount: 0,
+  tokenSamples: [],
+  hasRow: false,
+})
+const answerAgents = (agents: AgentInfo[]) => answer(agents)
+const finishedRun = (exitCode: number) =>
+  JSON.stringify([
+    { runId: RUN_ID, agentId: TEAMMATE_ID, label: 'pnpm test', state: 'finished', exitCode },
+  ])
+
+test('a finished run is sent to its teammate with the exit code and command, then marked told', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(1)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends).toEqual([
+    {
+      to: TEAMMATE_ID,
+      text: 'Your background command finished with exit code 1: `pnpm test`. Read its output from the background task, then carry on.',
+    },
+  ])
+  expect(runs.notified).toEqual([RUN_ID])
+})
+
+test('a lost run is sent as lost, with the command to run again', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = JSON.stringify([
+    { runId: RUN_ID, agentId: TEAMMATE_ID, label: 'pnpm test', state: 'lost' },
+  ])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends.map((s) => s.text)).toEqual([
+    'Your background command was lost: the process recording it ended without an exit code, so it may not have finished. Re-run it: `pnpm test`.',
+  ])
+  expect(runs.notified).toEqual([RUN_ID])
+})
+
+test('a send that is not delivered leaves the run untold', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  runs.control.send = () => ({ isDelivered: false, reason: 'no such agent' })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends.length).toBe(1)
+  expect(runs.notified).toEqual([])
+})
+
+test('a send that throws leaves the run untold, and the next tick sends again', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  runs.control.send = () => {
+    throw new Error('refused')
+  }
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends.length).toBe(2)
+  expect(runs.notified).toEqual([])
+})
+
+test('a run whose teammate has left the team is marked told without a send', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  runs.control.agents = []
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends).toEqual([])
+  expect(runs.notified).toEqual([RUN_ID])
+})
+
+test('a run whose teammate is between turns is still sent', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  runs.control.agents = [listedTeammate('idle')]
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends.length).toBe(1)
+  expect(runs.notified).toEqual([RUN_ID])
+})
+
+test('a list that exits non-zero sends nothing', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  runs.control.listExit = 3
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends).toEqual([])
+  expect(runs.notified).toEqual([])
+})
+
+test('two ticks that overlap on one run send it once', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  const release: (() => void)[] = []
+  runs.control.send = () =>
+    new Promise<SessionSendResult>((resolve) => release.push(() => resolve({ isDelivered: true })))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  const first = clock.advance(TICK_MS)
+  await flushSyncs()
+  await clock.advance(TICK_MS)
+  expect(runs.sends.length).toBe(1)
+
+  release[0]?.()
+  await first
+  await flushSyncs()
+  expect(runs.sends.length).toBe(1)
+  expect(runs.notified).toEqual([RUN_ID])
+})
+
+test('a run is told while the team sync is still waiting on the board', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  runs.control.holdSync = true
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  const tick = clock.advance(TICK_MS)
+  await flushSyncs()
+
+  expect(runs.control.held.length).toBe(1)
+  expect(runs.sends.length).toBe(1)
+  expect(runs.notified).toEqual([RUN_ID])
+  runs.control.held[0]?.()
+  await tick
+})
+
+test('a run is told while the lead’s turn is running', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs = wireRuns(on)
+  runs.control.listed = finishedRun(0)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await clock.advance(TICK_MS)
+
+  expect(runs.sends.length).toBe(1)
+  expect(runs.notified).toEqual([RUN_ID])
+})
+
+test('parseAgentRuns drops a finished entry with no integer exit code', () => {
+  const listed = parseAgentRuns(
+    JSON.stringify([
+      { runId: 'a', agentId: 'x', label: 'l', state: 'finished' },
+      { runId: 'b', agentId: 'x', label: 'l', state: 'finished', exitCode: 1.5 },
+      { runId: 'c', agentId: 'x', label: 'l', state: 'finished', exitCode: 2 },
+      { runId: 'd', agentId: 'x', label: 'l', state: 'lost' },
+    ])
+  )
+
+  expect(listed.map((run) => run.runId)).toEqual(['c', 'd'])
 })

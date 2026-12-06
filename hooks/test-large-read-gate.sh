@@ -100,12 +100,32 @@ BIG_BYTES=20001
 SUB_BIG="$REPO/docs/big.md"
 write_bytes "$SUB_BIG" 20001
 
+# Agents are told apart by the metadata Claude Code writes beside the transcript
+# (hooks/lib/actor.sh).
+META_DIR="$WORK/session/subagents"
+mkdir -p "$META_DIR"
+jq -n '{taskKind: "in_process_teammate", name: "impl", agentType: "impl",
+  spawnedAgentType: "workflow:implementer"}' > "$META_DIR/agent-aimpl-0123456789abcdef.meta.json"
+jq -n '{agentType: "general-purpose"}' > "$META_DIR/agent-a0123456789abcdef0.meta.json"
+agent_extra() {
+  jq -nc --arg id "$1" --arg t "$WORK/session.jsonl" '{agent_id: $id, session_id: "s", transcript_path: $t}'
+}
+TEAMMATE_EXTRA="$(agent_extra aimpl-0123456789abcdef)"
+SUBAGENT_EXTRA="$(agent_extra a0123456789abcdef0)"
+UNKNOWN_EXTRA="$(agent_extra aunknown-0123456789ab)"
+
 test_case "refuses a whole Read of a large file" \
   2 "$(refusal "$BIG" "$BIG_BYTES" 20000 "$READ_HINT")" "$(read_input "$BIG")"
 test_case "refuses whatever the session's agent_type" \
   2 "$(refusal "$BIG" "$BIG_BYTES" 20000 "$READ_HINT")" "$(read_input "$BIG" '{"agent_type": "workflow:senior-engineer"}')"
-test_case "allows a sub-agent" \
-  0 "" "$(read_input "$BIG" '{"agent_id": "sub-1", "agent_type": "workflow:implementer"}')"
+test_case "allows an ordinary sub-agent" \
+  0 "" "$(read_input "$BIG" "$SUBAGENT_EXTRA")"
+test_case "refuses an in-process teammate's whole Read, as for the main session" \
+  2 "$(refusal "$BIG" "$BIG_BYTES" 20000 "$READ_HINT")" "$(read_input "$BIG" "$TEAMMATE_EXTRA")"
+test_case "refuses an agent that can't be identified" \
+  2 "$(refusal "$BIG" "$BIG_BYTES" 20000 "$READ_HINT")" "$(read_input "$BIG" "$UNKNOWN_EXTRA")"
+test_case "allows an in-process teammate's ranged Read" \
+  0 "" "$(read_input "$BIG" "$(jq -c '. + {tool_input: {limit: 50}}' <<<"$TEAMMATE_EXTRA")")"
 test_case "allows a Read with an offset" \
   0 "" "$(read_input "$BIG" '{"tool_input": {"offset": 100}}')"
 test_case "allows a Read with a limit" \
@@ -153,8 +173,10 @@ test_case "allows cat through a symlink to a small file" \
   0 "" "$(shell_input "cat link-to-small.md")"
 test_case "allows cat through a dangling symlink" \
   0 "" "$(shell_input "cat dangling.md")"
-test_case "allows a sub-agent's cat" \
-  0 "" "$(shell_input "cat big.md" '{"agent_id": "sub-1"}')"
+test_case "allows an ordinary sub-agent's cat" \
+  0 "" "$(shell_input "cat big.md" "$SUBAGENT_EXTRA")"
+test_case "refuses an in-process teammate's cat" \
+  2 "$(refusal "$BIG" "$BIG_BYTES" 20000 "$SHELL_HINT")" "$(shell_input "cat big.md" "$TEAMMATE_EXTRA")"
 test_case "allows cat piped into head" \
   0 "" "$(shell_input "cat big.md | head -n 20")"
 test_case "allows cat with stderr folded into a pipe" \

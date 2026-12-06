@@ -13,9 +13,10 @@
 # cmp, so a missing or extra trailing newline fails.
 
 set -uo pipefail
-unset TEST_LOCK_HELD CLAUDE_CODE_SESSION_ID TEST_LOCK_ROOT TEST_LOCK_BEAT_SECONDS TEST_LOCK_LONG_SECONDS TEST_LOCK_DASHBOARD
+unset TEST_LOCK_HELD CLAUDE_CODE_SESSION_ID TEST_LOCK_ROOT TEST_LOCK_BEAT_SECONDS TEST_LOCK_LONG_SECONDS TEST_LOCK_DASHBOARD TEST_LOCK_MAILBOX
 
 TEST_LOCK="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/bin/test-lock"
+AGENT_RUN="$(dirname "$TEST_LOCK")/agent-run"
 TMP_ROOT="$(mktemp -d)"
 LOCK_DIR_NAME="claude-agent-tests-$(id -u)"
 PASS=0
@@ -49,6 +50,16 @@ main() {
     case_unlocked_run_is_not_flagged
     case_usage_errors
     case_bad_seconds_are_refused
+    case_agent_run_never_takes_the_lock
+    case_agent_run_ignores_beat_and_long_settings
+    case_agent_run_refusals
+    case_agent_run_is_recorded
+    case_agent_run_finish_is_recorded_after_the_lock_is_released
+    case_agent_run_without_the_lock_is_recorded
+    case_agent_run_without_a_session_runs_unrecorded
+    case_agent_run_start_refused_runs_unrecorded
+    case_agent_with_a_bad_id_is_refused
+    case_run_without_agent_records_nothing
     echo "test-lock: ${PASS} passed, ${FAIL} failed"
     [[ ${FAIL} -eq 0 ]]
 }
@@ -520,6 +531,161 @@ STUB
 # Records a pid the suite backgrounded, so cleanup kills it even when its case fails.
 track() {
     echo "$1" >> "${TMP_ROOT}/pids"
+}
+
+# --agent (FLOW-485) records the run through `mailbox agent-run`, here a stub that appends its
+# arguments to a log, prints a run id for `start`, and refuses `start` when STUB_FAIL_START is set.
+make_mailbox_stub() {
+    local dir="$1"
+    mkdir -p "$dir"
+    printf '%s\n' '#!/bin/bash' \
+        'printf "%s\n" "$*" >> "$STUB_LOG"' \
+        'if [[ "$2" == start ]]; then [[ -z "${STUB_FAIL_START:-}" ]] || exit 1; echo run-1; fi' \
+        'if [[ "$2" == finish && -n "${STUB_STATUS_FILE:-}" ]]; then "$STUB_TEST_LOCK" status > "$STUB_STATUS_FILE"; fi' > "${dir}/mailbox-stub"
+    chmod +x "${dir}/mailbox-stub"
+}
+
+normalise_pid() {
+    sed -E 's/--pid [0-9]+/--pid N/'
+}
+
+# agent-run records a run exactly as test-lock --agent does, but never takes the lock: while another
+# run holds it, agent-run starts at once, and a test-lock inside it still waits.
+case_agent_run_never_takes_the_lock() {
+    local dir="${TMP_ROOT}/agent-run-nolock" holder_pid ended_while_held=yes
+    make_mailbox_stub "$dir"
+    mkfifo "${dir}/release"
+    # The holder keeps the lock until the case writes to the fifo, so nothing here races a timer.
+    TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- sh -c 'touch "$1"; read _ < "$2"' _ "${dir}/holder-started" "${dir}/release" 2>/dev/null &
+    holder_pid=$!
+    track "$holder_pid"
+    wait_for "agent-run: holder started" 30 test -e "${dir}/holder-started" || return
+
+    (CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        "$AGENT_RUN" --agent aimpl-1 -- sh -c 'exit 3' >"${dir}/out" 2>"${dir}/err"; echo $? > "${dir}/rc") &
+    track "$!"
+    # The only timing assertion: agent-run finishes while the lock is still held, within 20 s.
+    wait_for "agent-run: finishes while another run holds the lock" 20 test -s "${dir}/rc" || ended_while_held=no
+    check "agent-run: starts and ends while another run holds the lock" "yes" "$ended_while_held"
+
+    (CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log2" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        "$AGENT_RUN" --agent aimpl-1 -- "$TEST_LOCK" -- true >"${dir}/out2" 2>"${dir}/err2"; echo $? > "${dir}/rc2") &
+    track "$!"
+    wait_for "agent-run: a test-lock inside it waits" 20 grep -q 'test-lock: waiting' "${dir}/err2"
+
+    printf x > "${dir}/release"
+    wait_for "agent-run: the nested test-lock runs once the holder lets go" 30 test -s "${dir}/rc2"
+    wait_for "agent-run: its exit code is written" 30 test -s "${dir}/rc"
+
+    check "agent-run: exits with the command's exit code" "3" "$(cat "${dir}/rc")"
+    check "agent-run: prints no waiting line" "0" "$(grep -c 'waiting' "${dir}/err")"
+    printf 'agent-run start --session lead-1 --agent aimpl-1 --label sh -c exit 3 --kind command --pid N\nagent-run finish --session lead-1 --run run-1 --exit 3\n' > "${dir}/log.expected"
+    normalise_pid < "${dir}/log" > "${dir}/log.normalised"
+    same_bytes "agent-run: start as a command run, then finish with the exit code, are recorded" "${dir}/log.expected" "${dir}/log.normalised"
+    check "agent-run: the nested test-lock waited for the lock" "1" "$(grep -c 'test-lock: waiting' "${dir}/err2")"
+}
+
+# Neither setting is used by the no-lock path, so a bad one doesn't stop agent-run from recording.
+case_agent_run_ignores_beat_and_long_settings() {
+    local dir="${TMP_ROOT}/agent-run-settings" rc
+    make_mailbox_stub "$dir"
+    CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        TEST_LOCK_BEAT_SECONDS=abc TEST_LOCK_LONG_SECONDS=0 "$AGENT_RUN" --agent aimpl-1 -- true >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+    check "agent-run: invalid beat and long settings don't stop it: exit" "0" "$rc"
+    check "agent-run: invalid beat and long settings don't stop it: recorded" "2" "$(wc -l < "${dir}/log" | tr -d ' ')"
+}
+
+case_agent_run_refusals() {
+    local dir="${TMP_ROOT}/agent-run-refusals" rc
+    mkdir -p "$dir"
+    TEST_LOCK_ROOT="$dir" "$TEST_LOCK" --no-lock -- true >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+    check "test-lock --no-lock without --agent: exits 2" "2" "$rc"
+    check "test-lock --no-lock without --agent: prints usage" "1" "$(grep -c '^usage: test-lock' "${dir}/err")"
+    "$AGENT_RUN" --agent aimpl-1 true >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+    check "agent-run without --: exits 64" "64" "$rc"
+    check "agent-run without --: prints its usage" "usage: agent-run --agent <agent id> -- <command> [args...]" "$(cat "${dir}/err")"
+}
+
+case_agent_run_is_recorded() {
+    local dir="${TMP_ROOT}/agent-run" rc
+    make_mailbox_stub "$dir"
+    CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        "$TEST_LOCK" --agent aimpl-1 -- bash -c 'exit 7' >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+    check "agent run: exits with the command's exit code" "7" "$rc"
+    printf 'agent-run start --session lead-1 --agent aimpl-1 --label bash -c exit 7 --kind test --pid N\nagent-run finish --session lead-1 --run run-1 --exit 7\n' > "${dir}/log.expected"
+    normalise_pid < "${dir}/log" > "${dir}/log.normalised"
+    same_bytes "agent run: start then finish with the exit code are recorded" "${dir}/log.expected" "${dir}/log.normalised"
+}
+
+case_agent_run_finish_is_recorded_after_the_lock_is_released() {
+    local dir="${TMP_ROOT}/agent-run-order"
+    make_mailbox_stub "$dir"
+    CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log" STUB_TEST_LOCK="$TEST_LOCK" STUB_STATUS_FILE="${dir}/status" \
+        TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        "$TEST_LOCK" --agent aimpl-1 -- bash -c 'exit 0' >"${dir}/out" 2>"${dir}/err"
+    printf 'free\n' > "${dir}/status.expected"
+    same_bytes "agent run: the lock is free when the finish is recorded" "${dir}/status.expected" "${dir}/status"
+}
+
+case_agent_run_without_the_lock_is_recorded() {
+    local dir="${TMP_ROOT}/agent-run-unlocked" rc
+    make_mailbox_stub "$dir"
+    CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="${dir}/no-such-root" \
+        "$TEST_LOCK" --agent aimpl-1 -- bash -c 'exit 4' >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+    check "agent run, lock unopenable: exits with the command's exit code" "4" "$rc"
+    printf 'agent-run start --session lead-1 --agent aimpl-1 --label bash -c exit 4 --kind test --pid N\nagent-run finish --session lead-1 --run run-1 --exit 4\n' > "${dir}/log.expected"
+    normalise_pid < "${dir}/log" > "${dir}/log.normalised"
+    same_bytes "agent run, lock unopenable: both records are still made" "${dir}/log.expected" "${dir}/log.normalised"
+}
+
+case_agent_run_without_a_session_runs_unrecorded() {
+    local dir="${TMP_ROOT}/agent-run-nosession" rc
+    make_mailbox_stub "$dir"
+    STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        "$TEST_LOCK" --agent aimpl-1 -- bash -c 'exit 6' >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+    check "agent run, no session: exits with the command's exit code" "6" "$rc"
+    printf 'test-lock: --agent needs CLAUDE_CODE_SESSION_ID — running unrecorded, so nothing will tell you when this ends\n' > "${dir}/line.expected"
+    grep 'needs CLAUDE_CODE_SESSION_ID' "${dir}/err" > "${dir}/line" || true
+    same_bytes "agent run, no session: says it runs unrecorded" "${dir}/line.expected" "${dir}/line"
+    check "agent run, no session: the mailbox is never called" "absent" "$([[ -e "${dir}/log" ]] && echo present || echo absent)"
+}
+
+case_agent_run_start_refused_runs_unrecorded() {
+    local dir="${TMP_ROOT}/agent-run-refused" rc
+    make_mailbox_stub "$dir"
+    CLAUDE_CODE_SESSION_ID=lead-1 STUB_FAIL_START=1 STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        "$TEST_LOCK" --agent aimpl-1 -- bash -c 'exit 3' >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+    check "agent run, start refused: the command still runs and its code is returned" "3" "$rc"
+    printf 'test-lock: could not record this run — running unrecorded, so nothing will tell you when this ends\n' > "${dir}/line.expected"
+    grep 'could not record this run' "${dir}/err" > "${dir}/line" || true
+    same_bytes "agent run, start refused: says it runs unrecorded" "${dir}/line.expected" "${dir}/line"
+    check "agent run, start refused: no finish is recorded" "1" "$(wc -l < "${dir}/log" | tr -d ' ')"
+}
+
+case_agent_with_a_bad_id_is_refused() {
+    local dir="${TMP_ROOT}/agent-bad-id" marker
+    mkdir -p "$dir"
+    marker="${dir}/ran"
+    TEST_LOCK_ROOT="$dir" "$TEST_LOCK" --agent 'a b' -- touch "$marker" >/dev/null 2>&1
+    check "agent: a bad id exits 2" "2" "$?"
+    check "agent: a bad id never runs the command" "absent" "$([[ -e "$marker" ]] && echo present || echo absent)"
+    "$TEST_LOCK" --agent >/dev/null 2>&1
+    check "agent: no id exits 2" "2" "$?"
+}
+
+case_run_without_agent_records_nothing() {
+    local dir="${TMP_ROOT}/no-agent"
+    make_mailbox_stub "$dir"
+    CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
+        "$TEST_LOCK" -- bash -c 'exit 0' >/dev/null 2>&1
+    check "no --agent: the mailbox is never called" "absent" "$([[ -e "${dir}/log" ]] && echo present || echo absent)"
 }
 
 # The CPU time a process and its children have used so far, in hundredths of a second.

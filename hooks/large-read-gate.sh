@@ -3,14 +3,15 @@
 # -- the main session, a team lead, an implementer or the senior engineer (FLOW-455). A file read
 # whole there is re-sent on every later request until compaction, so the session reads the part it
 # needs, searches it, or hands the read to a researcher sub-agent, and the refusal says so. Every
-# long-lived session is gated alike; the only distinction made is a sub-agent's call, which alone
-# carries agent_id.
+# long-lived agent is gated alike, an in-process teammate included (FLOW-485). The only one exempt
+# is an ordinary sub-agent, which `identify_actor` (`hooks/lib/actor.sh`) tells apart from a
+# teammate. An agent it can't identify is gated.
 #
-# Allowed: a sub-agent's call, a ranged Read (offset or limit), a file under this plugin's own
-# skills/, agents/ or commands/ (skills mark their reference files mandatory reading), a file named
-# review-standards.md in a .claude directory (the user's review standards checklist), a path that
-# is not a readable regular file, a binary file, and anything at or under LARGE_READ_GATE_MAX_BYTES
-# (default 20000; 0 turns the gate off).
+# Allowed: an ordinary sub-agent's call, a ranged Read (offset or limit), a file under this plugin's
+# own skills/, agents/ or commands/ (skills mark their reference files mandatory reading), a file
+# named review-standards.md in a .claude directory (the user's review standards checklist), a path
+# that is not a readable regular file, a binary file, and anything at or under
+# LARGE_READ_GATE_MAX_BYTES (default 20000; 0 turns the gate off).
 #
 # Fails open: no jq, or input that does not parse.
 #
@@ -45,7 +46,7 @@ main() {
   local tool_name agent_id
   tool_name=$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null) || exit 0
   agent_id=$(printf '%s' "$INPUT" | jq -r '.agent_id // empty' 2>/dev/null) || exit 0
-  if [[ -n "$agent_id" ]]; then
+  if [[ -n "$agent_id" ]] && is_ordinary_subagent "$INPUT"; then
     exit 0
   fi
 
@@ -935,6 +936,17 @@ Instead:
 A ranged read of the lines you change is enough for Edit.
 EOF
   exit 2
+}
+
+# Whether the payload comes from an ordinary sub-agent. A teammate, an agent that can't be
+# identified, or a missing helper all read as not one, so the gate applies.
+is_ordinary_subagent() {
+  local actor_lib="${SCRIPT_DIR}/lib/actor.sh"
+  [[ -r "$actor_lib" ]] || return 1
+  # shellcheck source=lib/actor.sh
+  source "$actor_lib" || return 1
+  identify_actor "$1"
+  [[ "$ACTOR_KIND" == "subagent" ]]
 }
 
 MAX_BYTES="${LARGE_READ_GATE_MAX_BYTES:-$DEFAULT_MAX_BYTES}"

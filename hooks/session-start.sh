@@ -3,8 +3,14 @@
 # plus the always-on output style and keep-it-simple rules.
 #
 # Run as `session-start.sh subagent` (the SubagentStart registration) it injects only the
-# keep-it-simple rules: a plain subagent never acts on the board contract and never writes a reply
-# to the user, so the contract and the output style are not its to carry.
+# keep-it-simple rules for a plain subagent, which never acts on the board contract and never writes
+# a reply to the user. An in-process teammate, or an agent with a well-formed id this hook can't
+# place, gets the same contract, output style and keep-it-simple rules a pane teammate's
+# SessionStart gives it, plus its agent id (FLOW-485). An agent with a malformed id, or one the hook
+# can't look up because jq or lib/actor.sh is missing, gets the keep-it-simple rules only. Claude
+# Code adds SubagentStart context again only when the agent's context no longer holds it, which
+# includes after compaction, so the same text on every run reaches the agent once and again after
+# each compaction.
 #
 # hooks.json runs this once per part: `session-start.sh session 2` emits part 2 (see PART_LIMIT).
 
@@ -20,29 +26,37 @@ if [[ ! "$part" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
-if [[ "$mode" != "subagent" ]]; then
-    if ! workflow_guide_content="$(cat "${PLUGIN_ROOT}/skills/workflow-guide/contract.md" 2>/dev/null)" \
-       || [[ -z "$workflow_guide_content" ]]; then
-        echo "session-start hook: ${PLUGIN_ROOT}/skills/workflow-guide/contract.md is missing or empty" >&2
+# In subagent mode the contract and the output style are a teammate's, so a plain subagent is not
+# warned about them: the warnings are held and printed once the agent is known to be a teammate.
+contract_warning=""
+output_style_warning=""
+
+if ! workflow_guide_content="$(cat "${PLUGIN_ROOT}/skills/workflow-guide/contract.md" 2>/dev/null)" \
+   || [[ -z "$workflow_guide_content" ]]; then
+    workflow_guide_content=""
+    contract_warning="session-start hook: ${PLUGIN_ROOT}/skills/workflow-guide/contract.md is missing or empty"
+    if [[ "$mode" != "subagent" ]]; then
+        echo "$contract_warning" >&2
         exit 1
     fi
+fi
 
-    # The contract gates correctness, so a missing contract is fatal (above). The output style shapes
-    # prose only — losing it must not cost the session its process rules, so a missing style file warns
-    # and degrades instead of exiting. The asymmetry is deliberate; test-session-start.sh pins both halves.
-    # Empty counts as missing: `cat` succeeds on an empty file, and dropping the style silently is the
-    # one outcome worse than dropping it loudly.
-    if ! output_style_content="$(cat "${PLUGIN_ROOT}/skills/workflow-guide/output-style.md" 2>/dev/null)" \
-       || [[ -z "$output_style_content" ]]; then
-        # NOT redundant — do not delete this as a dead assignment. A command substitution keeps whatever
-        # the command wrote before it failed, so a `cat` killed mid-read (this hook's process group being
-        # signalled on timeout is the everyday case) leaves PARTIAL content here, non-empty:
-        #   v="$( { cat big & p=$!; sleep .001; kill -TERM $p; wait $p; } )"   # len=913408 rc=143
-        # Without this line the hook warns "continuing without" and injects the fragment anyway. Pinned by
-        # the stubbed-cat case in test-session-start.sh.
-        output_style_content=""
-        echo "session-start hook: ${PLUGIN_ROOT}/skills/workflow-guide/output-style.md is missing or empty — continuing without the output style" >&2
-    fi
+# The contract gates correctness, so a missing contract is fatal (above). The output style shapes
+# prose only — losing it must not cost the session its process rules, so a missing style file warns
+# and degrades instead of exiting. The asymmetry is deliberate; test-session-start.sh pins both
+# halves. Empty counts as missing: `cat` succeeds on an empty file, and dropping the style silently
+# is the one outcome worse than dropping it loudly.
+if ! output_style_content="$(cat "${PLUGIN_ROOT}/skills/workflow-guide/output-style.md" 2>/dev/null)" \
+   || [[ -z "$output_style_content" ]]; then
+    # NOT redundant — do not delete this as a dead assignment. A command substitution keeps whatever
+    # the command wrote before it failed, so a `cat` killed mid-read (this hook's process group
+    # being signalled on timeout is the everyday case) leaves PARTIAL content here, non-empty:
+    #   v="$( { cat big & p=$!; sleep .001; kill -TERM $p; wait $p; } )"   # len=913408 rc=143
+    # Without this line the hook warns "continuing without" and injects the fragment anyway. Pinned
+    # by the stubbed-cat case in test-session-start.sh.
+    output_style_content=""
+    output_style_warning="session-start hook: ${PLUGIN_ROOT}/skills/workflow-guide/output-style.md is missing or empty — continuing without the output style"
+    [[ "$mode" == "subagent" ]] || echo "$output_style_warning" >&2
 fi
 
 # The keep-it-simple rules degrade exactly as the output style does, and for the same reason: they
@@ -108,8 +122,8 @@ escape_for_json() {
 PART_LIMIT=9000
 # The number of runs hooks.json registers per event.
 MAX_PARTS=4
-# The agent id block or the version warning: context that no file the overflow message names can
-# supply. On overflow it is appended to the last part's message.
+# The version warning: context that no file the overflow message names can supply. On overflow it
+# is appended to the last part's message.
 extras=""
 
 # Splits $1 into PARTS. A part ends only before a line that starts a unit: a blank line, a block's
@@ -178,8 +192,8 @@ part_text() {
 overflow_files() {
     local dir="${PLUGIN_ROOT}/skills/workflow-guide" out="" file
     local -a files=()
-    [[ "$mode" != "subagent" ]] && files+=("${dir}/contract.md")
-    [[ "$mode" != "subagent" && -n "$output_style_content" ]] && files+=("${dir}/output-style.md")
+    [[ "$mode" != "subagent" || -n "$agent_block" ]] && [[ -n "$workflow_guide_content" ]] && files+=("${dir}/contract.md")
+    [[ "$mode" != "subagent" || -n "$agent_block" ]] && [[ -n "$output_style_content" ]] && files+=("${dir}/output-style.md")
     [[ -n "$keep_it_simple_content" ]] && files+=("${dir}/keep-it-simple.md")
     for file in "${files[@]}"; do
         out+="${out:+, }${file}"
@@ -188,10 +202,12 @@ overflow_files() {
 }
 
 # An in-process teammate shares its lead's session id, so the commands that record its own state
-# need its agent id (FLOW-484). An agent that can't be identified is told too, since the edit gate
-# checks it the same way. The text is the same on every run for one agent: Claude Code adds
-# SubagentStart context again only when the agent's context no longer holds it. Prints nothing for
-# the main agent, an ordinary sub-agent, or when jq or the helper is missing.
+# need its agent id (FLOW-484), and a background command must go through test-lock or agent-run
+# with that id, or nothing tells the teammate it finished (FLOW-485). An agent that can't be
+# identified is told too, since the hooks guard it the same way. The text is the same on every run
+# for one agent: Claude Code adds SubagentStart context again only when the agent's context no
+# longer holds it. Prints nothing for the main agent, an ordinary sub-agent, or when jq or the
+# helper is missing.
 agent_id_block() {
     local input actor_lib text
     actor_lib="${SCRIPT_DIR}/lib/actor.sh"
@@ -208,7 +224,13 @@ agent_id_block() {
 
     text="Your agent id is ${ACTOR_ID}. You share your team lead's session, so record your own workflow entry with it, before your first file edit:
   workflow-state record-entry --phase <phase> --key \"<TICKET-ID>\" --agent \"${ACTOR_ID}\"
-Never run workflow-state bypass, or a dashboard session command other than status, key or heartbeat: they change your team lead's state."
+Never run workflow-state bypass, or a dashboard session command other than status, key or heartbeat: they change your team lead's state.
+Your hooks run in your team lead's directory, not yours: give every command and file path in full, starting from your worktree.
+Nothing tells you when a background command finishes unless it runs through one of these with your agent id:
+  a test suite (waits its turn for the test lock):  test-lock --agent \"${ACTOR_ID}\" -- <test command>
+  anything else (no lock):                          agent-run --agent \"${ACTOR_ID}\" -- <command>
+To run in another directory, put the cd inside the command: test-lock --agent \"${ACTOR_ID}\" -- bash -c 'cd <dir> && <test command>'
+When it finishes, a message tells you how it ended, even after your turn has ended. The Monitor tool is not available to you."
 
     printf '%s' "<EXTREMELY_IMPORTANT>"$'\n'"${text}"$'\n'"</EXTREMELY_IMPORTANT>"
 }
@@ -218,13 +240,25 @@ if [[ -n "$keep_it_simple_content" ]]; then
     keep_it_simple_block="<EXTREMELY_IMPORTANT>"$'\n'"How you build, on every task:"$'\n\n'"${keep_it_simple_content}"$'\n'"</EXTREMELY_IMPORTANT>"
 fi
 
+agent_block=""
 if [[ "$mode" == "subagent" ]]; then
-    context="$keep_it_simple_block"
     agent_block=$(agent_id_block)
+    # A teammate gets the contract and output style a pane teammate's SessionStart gives it. Its
+    # agent id goes first, so part 1 always carries it, and so extras stays empty: on overflow
+    # part 4 names the rule files and the id is already in part 1.
+    context=""
     if [[ -n "$agent_block" ]]; then
-        context+="${context:+$'\n\n'}${agent_block}"
-        extras="$agent_block"
+        [[ -n "$contract_warning" ]] && echo "$contract_warning" >&2
+        [[ -n "$output_style_warning" ]] && echo "$output_style_warning" >&2
+        context="$agent_block"
+        if [[ -n "$workflow_guide_content" ]]; then
+            context+=$'\n\n'"<EXTREMELY_IMPORTANT>"$'\n'"BEFORE responding to any request, obey this contract:"$'\n\n'"${workflow_guide_content}"$'\n'"</EXTREMELY_IMPORTANT>"
+        fi
+        if [[ -n "$output_style_content" ]]; then
+            context+=$'\n\n'"<EXTREMELY_IMPORTANT>"$'\n'"This is how you write to the user, on every reply:"$'\n\n'"${output_style_content}"$'\n'"</EXTREMELY_IMPORTANT>"
+        fi
     fi
+    [[ -n "$keep_it_simple_block" ]] && context+="${context:+$'\n\n'}${keep_it_simple_block}"
     [[ -z "$context" ]] && exit 0
     split_context "$context"
     part_text "$part"

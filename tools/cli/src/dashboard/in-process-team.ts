@@ -1,3 +1,6 @@
+// in-process-team.ts and agent-runs.ts import each other, but every cross-reference is used inside
+// a function, never while a module loads, so evaluation order doesn't matter.
+import { agentsWithRunningRuns } from '../mailbox/agent-runs.ts'
 import { claimLockWithin, releaseLockAt } from '../pr-monitor/lock.ts'
 import { readProcessStart } from '../process-table.ts'
 import {
@@ -100,14 +103,23 @@ export const liveInProcessTeam = (leadId: string): InProcessTeam | undefined => 
 export const isTeamLive = (team: InProcessTeam): boolean => isOwnerAlive(team.owner)
 
 /**
- * The names of in-process members whose turn is under way. Read without a lock, like
- * busyTeammateLabels: every writer replaces the file whole. An absent, unreadable or malformed
+ * The names of in-process members whose turn is under way, or who have a test run recorded by
+ * `test-lock --agent` in progress (FLOW-485), so a teammate waiting on its tests stays busy after
+ * its turn ends. A command run recorded by `agent-run` doesn't count. Read without a lock, like
+ * busyTeammateLabels: every writer replaces its file whole. An absent, unreadable or malformed
  * snapshot reads as none, so an unknown snapshot never grants the lead a wait.
  */
-export const busyInProcessLabels = (leadId: string): string[] =>
-  (liveInProcessTeam(leadId)?.members ?? [])
-    .filter((member) => member.status === 'running')
+export const busyInProcessLabels = (leadId: string): string[] => {
+  const members = liveInProcessTeam(leadId)?.members ?? []
+  if (members.length === 0) {
+    return []
+  }
+
+  const running = agentsWithRunningRuns(leadId)
+  return members
+    .filter((member) => member.status === 'running' || running.has(member.agentId))
     .map((member) => member.name)
+}
 
 /**
  * What the sync numbered `seq` from the same owner reports, comparing the saved members with the new
@@ -223,7 +235,7 @@ const report = (
 
 // A pid is reused once its process exits, so the start time must match too. `readProcessStart` is
 // the reading resolveClaudeProcess saved as `startedAt`, so the two compare exactly.
-const isOwnerAlive = (owner: ClaudeProcess): boolean => {
+export const isOwnerAlive = (owner: ClaudeProcess): boolean => {
   try {
     process.kill(owner.pid, 0)
   } catch (err) {

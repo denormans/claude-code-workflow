@@ -55,6 +55,31 @@ extract_context() {
   python3 -c 'import json,sys; print(json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"])'
 }
 
+# subagent_context_all HOOK: reads one SubagentStart payload on stdin, runs HOOK subagent for parts
+# 1 to 4 with it, and prints the decoded contexts joined in order, part headers dropped. The hook
+# sends a teammate's rules in parts, so a check on the whole text reads them joined.
+subagent_context_all() {
+  local hook="$1" payload n files=()
+  payload="$(cat)"
+  for n in 1 2 3 4; do
+    printf '%s' "$payload" | "$hook" subagent "$n" >"$TMP_ROOT/sub-all-$n.txt" 2>/dev/null
+    files+=("$TMP_ROOT/sub-all-$n.txt")
+  done
+  python3 -I -c '
+import json, sys
+out = []
+for path in sys.argv[1:]:
+    with open(path, "rb") as fh:
+        raw = fh.read().decode("utf-8")
+    if not raw.strip():
+        continue
+    c = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+    if c.startswith("Workflow rules, part"):
+        c = c.split("\n\n", 1)[1]
+    out.append(c)
+sys.stdout.write("\n".join(out))' "${files[@]}"
+}
+
 # --- Case 1: both files present -> both blocks injected ---------------------
 ROOT1="$TMP_ROOT/both"
 make_root "$ROOT1" "CONTRACT_MARKER_ONE" "STYLE_MARKER_ONE"
@@ -291,7 +316,8 @@ printf 'session-start hook: %s/%s\n' "$ROOT7B" "$RULES_WARNING_TAIL" >"$TMP_ROOT
 check_file "rules missing: stderr is exactly the warning" "$TMP_ROOT/want7b.txt" "$TMP_ROOT/err7b.txt"
 
 # Subagent mode: rules only, under SubagentStart. The contract is absent from this root on
-# purpose: a subagent never needs it, so its absence must not make the hook exit 1.
+# purpose: a plain subagent never needs it, so its absence must not make the hook exit 1 or warn.
+CONTRACT_WARNING_TAIL="skills/workflow-guide/contract.md is missing or empty"
 ROOT7C="$TMP_ROOT/subagent"
 make_root "$ROOT7C" "-" "STYLE_MARKER_7C" "RULES_MARKER_7C"
 "$ROOT7C/hooks/session-start.sh" subagent >"$TMP_ROOT/out7c.txt" 2>"$TMP_ROOT/err7c.txt"
@@ -402,11 +428,22 @@ printf '{"hook_event_name":"SubagentStart","agent_type":"workflow:current-state-
   "$CANARY_WT" >"$TMP_ROOT/canary-in.json"
 (cd "$CANARY_WT" && "$HOOK_SCRIPT" subagent <"$TMP_ROOT/canary-in.json" >"$TMP_ROOT/canary-out.txt" 2>"$TMP_ROOT/canary-err.txt")
 check "subagent injection: exit 0" "0" "$?"
-CTX9="$(extract_context <"$TMP_ROOT/canary-out.txt")"
+CTX9="$(cd "$CANARY_WT" && subagent_context_all "$HOOK_SCRIPT" <"$TMP_ROOT/canary-in.json")"
 case "$CTX9" in *"<keep-it-simple>"*) r=yes ;; *) r=no ;; esac
 check "subagent injection: rules block present" "yes" "$r"
+# The canary checks read every part's raw stdout and stderr, and first show that the stream is the
+# hook's own: each run exited 0 and the stream holds the rules block.
+RAW9=""
+RCS9=""
+for n in 1 2 3 4; do
+  RAW9+="$(cd "$CANARY_WT" && "$HOOK_SCRIPT" subagent "$n" <"$TMP_ROOT/canary-in.json" 2>&1)"
+  RCS9+="$? "
+done
+check "subagent injection: every raw part run exits 0" "0 0 0 0 " "$RCS9"
+case "$RAW9" in *"<keep-it-simple>"*) r=yes ;; *) r=no ;; esac
+check "subagent injection: the raw stream holds the rules block" "yes" "$r"
 for canary in CANARY-PRD-9Z CANARY-77 docs/plans; do
-  case "$CTX9" in *"$canary"*) r=leaked ;; *) r=absent ;; esac
+  case "$RAW9" in *"$canary"*) r=leaked ;; *) r=absent ;; esac
   check "subagent injection: $canary absent" "absent" "$r"
 done
 
@@ -423,20 +460,26 @@ start_payload() {
 start_payload aimpl-0123456789abcdef | "$HOOK_SCRIPT" subagent >"$TMP_ROOT/out10a.txt" 2>"$TMP_ROOT/err10a.txt"
 check "teammate: exit 0" "0" "$?"
 check_file "teammate: stderr empty" "$TMP_ROOT/empty.txt" "$TMP_ROOT/err10a.txt"
-CTX10A="$(extract_context <"$TMP_ROOT/out10a.txt")"
+CTX10A="$(start_payload aimpl-0123456789abcdef | subagent_context_all "$HOOK_SCRIPT")"
 EXPECTED_BLOCK10='<EXTREMELY_IMPORTANT>
 Your agent id is aimpl-0123456789abcdef. You share your team lead'"'"'s session, so record your own workflow entry with it, before your first file edit:
   workflow-state record-entry --phase <phase> --key "<TICKET-ID>" --agent "aimpl-0123456789abcdef"
 Never run workflow-state bypass, or a dashboard session command other than status, key or heartbeat: they change your team lead'"'"'s state.
+Your hooks run in your team lead'"'"'s directory, not yours: give every command and file path in full, starting from your worktree.
+Nothing tells you when a background command finishes unless it runs through one of these with your agent id:
+  a test suite (waits its turn for the test lock):  test-lock --agent "aimpl-0123456789abcdef" -- <test command>
+  anything else (no lock):                          agent-run --agent "aimpl-0123456789abcdef" -- <command>
+To run in another directory, put the cd inside the command: test-lock --agent "aimpl-0123456789abcdef" -- bash -c '"'"'cd <dir> && <test command>'"'"'
+When it finishes, a message tells you how it ended, even after your turn has ended. The Monitor tool is not available to you.
 </EXTREMELY_IMPORTANT>'
-printf '%s\n' "$CTX10A" | awk '/^<EXTREMELY_IMPORTANT>$/ { block = "" } { block = block $0 "\n" } END { printf "%s", block }' \
+printf '%s\n' "$CTX10A" | awk '/^<EXTREMELY_IMPORTANT>$/ { n++ } n == 1 { print } /^<\/EXTREMELY_IMPORTANT>$/ && n == 1 { exit }' \
   >"$TMP_ROOT/block10a.txt"
 printf '%s\n' "$EXPECTED_BLOCK10" >"$TMP_ROOT/expected-block10.txt"
 check_file "teammate: the agent id block is exactly the expected text" \
   "$TMP_ROOT/expected-block10.txt" "$TMP_ROOT/block10a.txt"
 case "$CTX10A" in *"<keep-it-simple>"*) r=yes ;; *) r=no ;; esac
 check "teammate: the rules block is still there" "yes" "$r"
-check "teammate: two blocks" "2" "$(printf '%s' "$CTX10A" | grep -c '<EXTREMELY_IMPORTANT>')"
+check "teammate: four blocks (contract, output style, rules, agent id)" "4" "$(printf '%s' "$CTX10A" | grep -c '<EXTREMELY_IMPORTANT>')"
 start_payload aimpl-0123456789abcdef | "$HOOK_SCRIPT" subagent >"$TMP_ROOT/out10b.txt" 2>/dev/null
 check_file "teammate: the same text on every run" "$TMP_ROOT/out10a.txt" "$TMP_ROOT/out10b.txt"
 start_payload a0123456789abcdef0 | "$HOOK_SCRIPT" subagent >"$TMP_ROOT/out10c.txt" 2>/dev/null
@@ -444,6 +487,55 @@ CTX10C="$(extract_context <"$TMP_ROOT/out10c.txt")"
 check "sub-agent: one block, the rules only" "1" "$(printf '%s' "$CTX10C" | grep -c '<EXTREMELY_IMPORTANT>')"
 case "$CTX10C" in *"agent id"*) r=leaked ;; *) r=absent ;; esac
 check "sub-agent: not told an agent id" "absent" "$r"
+case "$CTX10C" in *"<workflow-contract>"* | *"<output-style>"*) r=leaked ;; *) r=absent ;; esac
+check "sub-agent: no contract or output style" "absent" "$r"
+
+# --- Case 10b: a teammate gets the full rules, in order (FLOW-485) --------------------------------
+# $1 = context, the parts joined. Prints yes when the six markers appear in the order the hook
+# emits them: the agent id block first, so part 1 holds it.
+in_order() {
+  local rest="$1" marker
+  for marker in "Your agent id is" 'test-lock --agent "' 'agent-run --agent "' "<workflow-contract>" "<output-style>" "<keep-it-simple>"; do
+    case "$rest" in *"$marker"*) rest="${rest#*"$marker"}" ;; *) echo "no ($marker)"; return ;; esac
+  done
+  echo yes
+}
+check "teammate: id block and background forms, then contract, output style and rules, in order" "yes" \
+  "$(in_order "$(start_payload aimpl-0123456789abcdef | subagent_context_all "$HOOK_SCRIPT")")"
+# An agent with an id but no metadata and no team config can't be identified: treated the same.
+check "unknown agent: the same five parts, in order" "yes" \
+  "$(in_order "$(jq -n --arg t "$TMP_ROOT/none.jsonl" \
+    '{hook_event_name: "SubagentStart", session_id: "s11", agent_id: "aunknown0123", agent_type: "x", transcript_path: $t}' \
+    | subagent_context_all "$HOOK_SCRIPT")")"
+
+# A missing contract degrades a teammate too: exit 0, output style, rules and id block, a warning.
+ROOT11="$TMP_ROOT/teammate-no-contract"
+make_root "$ROOT11" "-" "STYLE_MARKER_11" "RULES_MARKER_11"
+mkdir -p "$ROOT11/hooks/lib"
+cp "$(dirname "$HOOK_SCRIPT")/lib/actor.sh" "$ROOT11/hooks/lib/actor.sh"
+start_payload aimpl-0123456789abcdef | "$ROOT11/hooks/session-start.sh" subagent >"$TMP_ROOT/out11c.txt" 2>"$TMP_ROOT/err11c.txt"
+check "teammate, contract missing: exit 0" "0" "${PIPESTATUS[1]}"
+printf 'session-start hook: %s/%s\n' "$ROOT11" "$CONTRACT_WARNING_TAIL" >"$TMP_ROOT/want11c.txt"
+check_file "teammate, contract missing: stderr is exactly the contract warning" "$TMP_ROOT/want11c.txt" "$TMP_ROOT/err11c.txt"
+CTX11C="$(start_payload aimpl-0123456789abcdef | subagent_context_all "$ROOT11/hooks/session-start.sh")"
+case "$CTX11C" in *"Your agent id is"*STYLE_MARKER_11*RULES_MARKER_11*) r=yes ;; *) r=no ;; esac
+check "teammate, contract missing: id block, style and rules in order" "yes" "$r"
+check "teammate, contract missing: three blocks" "3" "$(printf '%s' "$CTX11C" | grep -c '<EXTREMELY_IMPORTANT>')"
+
+# Pin, not a regression test: session mode is byte-identical to origin/main's hook on the same
+# files.
+if git -C "$(dirname "$HOOK_SCRIPT")" rev-parse --verify -q origin/main >/dev/null; then
+  BASE_ROOT="$TMP_ROOT/base-root"
+  mkdir -p "$BASE_ROOT/hooks" "$BASE_ROOT/skills"
+  cp -R "$(dirname "$HOOK_SCRIPT")/../skills/workflow-guide" "$BASE_ROOT/skills/workflow-guide"
+  cp -R "$(dirname "$HOOK_SCRIPT")/lib" "$BASE_ROOT/hooks/lib"
+  git -C "$(dirname "$HOOK_SCRIPT")" show origin/main:hooks/session-start.sh >"$BASE_ROOT/hooks/session-start.sh"
+  chmod +x "$BASE_ROOT/hooks/session-start.sh"
+  cp "$HOOK_SCRIPT" "$BASE_ROOT/hooks/session-start-new.sh"
+  "$BASE_ROOT/hooks/session-start.sh" >"$TMP_ROOT/base-out.txt" 2>/dev/null
+  "$BASE_ROOT/hooks/session-start-new.sh" >"$TMP_ROOT/new-out.txt" 2>/dev/null
+  check_file "session mode: stdout is byte-identical to origin/main's hook" "$TMP_ROOT/base-out.txt" "$TMP_ROOT/new-out.txt"
+fi
 
 # --- Case 11: the context goes out in parts, each under the hook cap (FLOW-492) ----------------
 # Claude Code shows the model only a 2,000-character preview of a hook's additionalContext over
@@ -687,15 +779,26 @@ This workflow plugin needs Claude Code 2.1.290 or newer, and this session runs 2
   check "11c overflow: subagent part 4 names only the rules file" \
     "SubagentStart|hookSpecificOutput|additionalContext,hookEventName|Workflow rules, part 4 of 4. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: $ROOT11C2/skills/workflow-guide/keep-it-simple.md." \
     "$(part_shape "$TMP_ROOT/p11c-sub-4.txt")"
-  # An in-process teammate's agent id block is in no file either, so it survives the overflow.
-  start_payload aimpl-0123456789abcdef | "$ROOT11C2/hooks/session-start.sh" subagent 4 >"$TMP_ROOT/p11c-id-4.txt" 2>"$TMP_ROOT/p11c-id-4.err"
-  printf '%s\n' "$?" >"$TMP_ROOT/p11c-id-4.rc"
+  # An in-process teammate's agent id block is the first thing in part 1, so an overflow loses
+  # nothing of it: part 4 names the rule files a teammate carries, the contract and output style
+  # among them, and has no id block of its own.
+  ROOT11C3="$TMP_ROOT/split-overflow-teammate"
+  make_root "$ROOT11C3" "$BIG11C" "STYLE_MARKER_11C3" "RULES_MARKER_11C3"
+  cp -R "$REAL_ROOT/hooks/lib" "$ROOT11C3/hooks/lib"
+  for n in 1 4; do
+    start_payload aimpl-0123456789abcdef | "$ROOT11C3/hooks/session-start.sh" subagent "$n" >"$TMP_ROOT/p11c-id-$n.txt" 2>"$TMP_ROOT/p11c-id-$n.err"
+    printf '%s\n' "$?" >"$TMP_ROOT/p11c-id-$n.rc"
+  done
   check_runs "11c overflow, agent id" "$TMP_ROOT/p11c-id" 4 4
-  check "11c overflow: subagent part 4 carries the agent id block after the file list" \
-    "Workflow rules, part 4 of 4. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: $ROOT11C2/skills/workflow-guide/keep-it-simple.md.
+  check_runs "11c overflow, agent id part 1" "$TMP_ROOT/p11c-id" 1 1
+  WG11C3="$ROOT11C3/skills/workflow-guide"
+  check "11c overflow: teammate part 4 names the rule files and nothing else" \
+    "Workflow rules, part 4 of 4. The rules continue past what this hook can show. Before anything else, read these files in full with the Read tool: $WG11C3/contract.md, $WG11C3/output-style.md, $WG11C3/keep-it-simple.md." \
+    "$(part_context "$TMP_ROOT/p11c-id-4.txt")"
+  check "11c overflow: teammate part 1 opens with the agent id block" "$(header_of 1 4)
 
 $EXPECTED_BLOCK10" \
-    "$(part_context "$TMP_ROOT/p11c-id-4.txt")"
+    "$(part_context "$TMP_ROOT/p11c-id-1.txt" | head -n "$(( $(printf '%s\n' "$EXPECTED_BLOCK10" | wc -l) + 2 ))")"
 fi
 
 if want_case 11d; then

@@ -219,19 +219,28 @@ export type LeadTeamUpdate = 'saved' | 'unchanged' | 'locked'
 
 /**
  * Runs `body` under the lead lock and, when it reports a change, re-records the lead's own leaves
- * as a teammate turn change does. For the in-process team sync, so the busy state it saves and
- * the board record built on it are one locked step. A lock that cannot be claimed changes nothing.
+ * as a teammate turn change does. For the in-process team sync, so the busy state it saves and the
+ * board record built on it are one locked step. A lock that cannot be claimed changes nothing.
  * `saved` when `body` reported a change, `unchanged` when it did not, and `locked` when the lock
- * could not be claimed and `body` never ran.
+ * could not be claimed and `body` never ran. The claim waits at most `waitMs` when it is given, and
+ * never longer than the usual wait bound.
  */
-export const updateLeadTeam = (leadId: string, body: () => boolean): LeadTeamUpdate => {
+export const updateLeadTeam = (
+  leadId: string,
+  body: () => boolean,
+  waitMs?: number
+): LeadTeamUpdate => {
   let isChanged = false
-  const didRun = tryLeadLock(leadId, () => {
-    isChanged = body()
-    if (isChanged) {
-      rerecordLead(leadId, liveTurns(readTurns(leadId)))
-    }
-  })
+  const didRun = tryLeadLock(
+    leadId,
+    () => {
+      isChanged = body()
+      if (isChanged) {
+        rerecordLead(leadId, liveTurns(readTurns(leadId)))
+      }
+    },
+    waitMs
+  )
   if (!didRun) {
     return 'locked'
   }
@@ -474,10 +483,12 @@ const withLeadLock = (leadId: string, body: () => void): void => {
   tryLeadLock(leadId, body)
 }
 
-// Runs `body` under the lead lock and returns whether it ran.
-const tryLeadLock = (leadId: string, body: () => void): boolean => {
+// Runs `body` under the lead lock and returns whether it ran. The claim waits at most `waitMs`, and
+// never longer than lockWaitMs().
+const tryLeadLock = (leadId: string, body: () => void, waitMs?: number): boolean => {
   const lockPath = storePath(sessionGlobalScope(leadId), LOCK_FILE)
-  if (!claimLockWithin(lockPath, 'teammate turns', lockWaitMs(), LOCK_POLL_MS)) {
+  const wait = waitMs === undefined ? lockWaitMs() : Math.min(waitMs, lockWaitMs())
+  if (!claimLockWithin(lockPath, 'teammate turns', wait, LOCK_POLL_MS)) {
     process.stderr.write('dashboard: teammate turns are locked by another writer; skipped\n')
     return false
   }

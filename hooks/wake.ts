@@ -1,4 +1,4 @@
-import type { AgentInfo, Register } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
 // The session's own waker (FLOW-400). While the session is idle it asks `mailbox check` whether
 // anything should wake it, and starts a turn carrying whatever is new. It only schedules: what is
@@ -44,6 +44,7 @@ const TURN_START_TIMEOUT_MS = 250_000
 // locked step, which re-records the lead as long again: 55s. Its own file reads and the one atomic
 // write are plain file I/O. 20 + 55 + 55 + 20 = 150s.
 const TEAMMATES_SYNC_TIMEOUT_MS = 150_000
+const AGENT_RUNS_TIMEOUT_MS = 15_000
 const IN_PROCESS_KIND = 'in_process_teammate'
 // `mailbox check` exits 0 on a complete read and 3 on a partial one: there is no board binary, a board
 // read failed or its output was unparseable, or the registry was unreadable, so the answers listed
@@ -55,6 +56,10 @@ const PARTIAL_EXIT = 3
 const ENTRY_START = /\n(?=\[(?:dashboard|pr-monitor|renovate-pr-monitor|team|turn)\] )/
 const RELEASED_ITEM = /^\[dashboard\] item (\S+) /
 const FAILED_TURN_ENTRY = /^\[turn\] /
+
+// Run ids a tick is telling right now. A tick adds a run before it awaits that run's send and
+// removes it in finally, so an overlapping tick never sends the same result twice.
+const runsInFlight = new Set<string>()
 
 export const register: Register = (on) => {
   // Module memory, so a reload starts all of these at their initial value: the next turn.start sets
@@ -358,6 +363,9 @@ export const register: Register = (on) => {
         // Read every tick, not once: after a `/clear` or a resume the process goes on under another
         // session id.
         sessionId = await $.session.id()
+        // Before the team sync, which a slow board can hold for minutes: telling a teammate its
+        // result needs nothing from it.
+        await tellAgentRuns($, sessionId)
         // The team as the list shows it now, sent only when it differs from the last report: this
         // corrects a missed event, such as a teammate stopped partway through a turn, and never
         // reports activity of its own.
@@ -722,3 +730,103 @@ const releasedItemId = (entry: string): string | undefined => RELEASED_ITEM.exec
 
 const asStringArray = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+
+/**
+ * Tells each in-process teammate how its `agent-run` or `test-lock --agent` run ended (FLOW-485).
+ * Claude Code doesn't wake a teammate when a background command finishes, and `$.session.send`
+ * does: a message starts a new turn for an idle teammate and queues for a busy one. A run is marked
+ * told only after its send is delivered, and the CLI marks it only if it is still finished or lost
+ * under its lock. A refused send, or a failed read or mark, leaves the run for the next tick. Two
+ * things clear a run: its send is delivered, or its teammate is no longer on the team's agent list,
+ * which is marked told with no send since nothing can receive it. An agent list that can't be read
+ * clears nothing. A mark that fails after a delivered send leaves the run untold, so the next tick
+ * sends it again: a repeat of how a run ended is harmless, and the alternative is a run marked told
+ * before it was delivered.
+ */
+const tellAgentRuns = async ($: EngineInterface, sessionId: string): Promise<void> => {
+  const listed = await $.process
+    .run([`${$.plugin.root}/bin/mailbox`, 'agent-runs', '--session', sessionId], {
+      timeoutMs: AGENT_RUNS_TIMEOUT_MS,
+    })
+    .catch(() => undefined)
+  if (listed === undefined || listed.exitCode !== 0) {
+    return
+  }
+
+  const runs = parseAgentRuns(listed.stdout)
+  if (runs.length === 0) {
+    return
+  }
+
+  const agents = await $.agent.list().catch(() => undefined)
+  const presentIds = agents === undefined ? undefined : new Set(agents.map((agent) => agent.id))
+  for (const run of runs) {
+    if (runsInFlight.has(run.runId)) {
+      continue
+    }
+
+    runsInFlight.add(run.runId)
+    try {
+      if (presentIds !== undefined && !presentIds.has(run.agentId)) {
+        await markAgentRunTold($, sessionId, run.runId)
+        continue
+      }
+
+      const sent = await $.session
+        .send({ to: { agentId: run.agentId }, text: agentRunMessage(run) })
+        .catch(() => undefined)
+      if (sent?.isDelivered !== true) {
+        continue
+      }
+
+      await markAgentRunTold($, sessionId, run.runId)
+    } finally {
+      runsInFlight.delete(run.runId)
+    }
+  }
+}
+
+const markAgentRunTold = async ($: EngineInterface, sessionId: string, runId: string) => {
+  await $.process
+    .run(
+      [`${$.plugin.root}/bin/mailbox`, 'agent-runs', '--session', sessionId, '--notified', runId],
+      { timeoutMs: AGENT_RUNS_TIMEOUT_MS }
+    )
+    .catch(() => undefined)
+}
+
+interface ListedRun {
+  runId: string
+  agentId: string
+  label: string
+  state: 'finished' | 'lost'
+  exitCode?: number
+}
+
+export const parseAgentRuns = (stdout: string): ListedRun[] => {
+  try {
+    const parsed: unknown = JSON.parse(stdout)
+    return Array.isArray(parsed) ? parsed.filter(isListedRun) : []
+  } catch {
+    return []
+  }
+}
+
+export const agentRunMessage = (run: ListedRun): string =>
+  run.state === 'finished'
+    ? `Your background command finished with exit code ${run.exitCode}: \`${run.label}\`. Read its output from the background task, then carry on.`
+    : `Your background command was lost: the process recording it ended without an exit code, so it may not have finished. Re-run it: \`${run.label}\`.`
+
+const isListedRun = (value: unknown): value is ListedRun => {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+
+  const run = value as Record<string, unknown>
+  return (
+    typeof run.runId === 'string' &&
+    typeof run.agentId === 'string' &&
+    typeof run.label === 'string' &&
+    (run.state === 'lost' || (run.state === 'finished' && Number.isInteger(run.exitCode)))
+  )
+}

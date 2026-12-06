@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { buildCommand, buildRouteMap } from '@stricli/core'
+import { runAgentRun, runAgentRuns, type AgentRunFlags } from '../mailbox/agent-runs.ts'
 import { isBoardSession, runCheck } from '../mailbox/check.ts'
 import {
   clearFailedTurn,
@@ -142,6 +143,68 @@ const turnSucceededCommand = buildCommand({
   },
 })
 
+const agentRunCommand = buildCommand<AgentRunFlags, [string]>({
+  docs: {
+    brief:
+      "Record the start (prints the run id) or the end of an in-process teammate's background command; called by agent-run and test-lock --agent",
+  },
+  parameters: {
+    flags: {
+      session: requiredSessionFlag,
+      agent: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'The teammate agent id (start)',
+        optional: true,
+      },
+      label: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'The command being run (start)',
+        optional: true,
+      },
+      kind: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'test (default, keeps the teammate busy) or command (start)',
+        optional: true,
+      },
+      pid: { kind: 'parsed', parse: Number, brief: "test-lock's own pid (start)", optional: true },
+      run: { kind: 'parsed', parse: String, brief: 'The run id (finish)', optional: true },
+      exit: { kind: 'parsed', parse: Number, brief: 'The exit code (finish)', optional: true },
+    },
+    positional: {
+      kind: 'tuple',
+      parameters: [{ parse: String, brief: 'start | finish', placeholder: 'action' }],
+    },
+  },
+  func(flags: AgentRunFlags, action: string) {
+    runAgentRun(action, flags)
+  },
+})
+
+const agentRunsCommand = buildCommand({
+  docs: {
+    brief:
+      "Print the in-process teammates' test-lock runs that are finished or lost and not yet told, as JSON; --notified <run id> marks one as told",
+  },
+  parameters: {
+    flags: {
+      session: requiredSessionFlag,
+      notified: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'Mark this run id as told',
+        optional: true,
+      },
+    },
+    positional: { kind: 'tuple', parameters: [] },
+  },
+  func(flags: { session: string; notified?: string }) {
+    runAgentRuns(flags)
+  },
+})
+
 const parseStopFailure = (raw: string): StopFailureInput => {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown> | null
@@ -174,6 +237,8 @@ const parseInstant = (value: string): string => {
 
 export const mailboxRoutes = buildRouteMap({
   routes: {
+    'agent-run': agentRunCommand,
+    'agent-runs': agentRunsCommand,
     check: checkCommand,
     'stop-gate': stopGateCommand,
     teammates: teammatesCommand,
@@ -182,6 +247,7 @@ export const mailboxRoutes = buildRouteMap({
     'turn-succeeded': turnSucceededCommand,
   },
   docs: {
-    brief: 'Wake-source check for the wake mod, the Stop hook gate, and the teammate roster',
+    brief:
+      'Wake-source check for the wake mod, the Stop hook gate, the teammate roster and in-process background commands',
   },
 })

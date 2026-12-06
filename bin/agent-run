@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# agent-run — runs one background command for an in-process teammate and records how it ended
+# (FLOW-485).
+#
+#   agent-run --agent <agent id> -- <command> [args...]
+#
+# Claude Code doesn't wake an in-process teammate when a background command it started finishes.
+# This records the run in the lead's session store when it starts and its exit code when it ends, so
+# the wake mod tells the teammate how it ended. It never takes the test lock, so a dev server or
+# watcher run this way blocks nobody's tests, and it doesn't make the teammate count as busy while
+# it runs, so a long-lived command never holds the lead's Stop gate. A test suite is run as
+# `test-lock --agent <id> -- <tests>` instead: it waits its turn and keeps the teammate busy.
+#
+# It is test-lock's recording path with the lock left out (bin/test-lock --no-lock).
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+[[ "${1:-}" == "--agent" && -n "${2:-}" && "${3:-}" == "--" && $# -ge 4 ]] || {
+    echo "usage: agent-run --agent <agent id> -- <command> [args...]" >&2
+    exit 64
+}
+exec "${SCRIPT_DIR}/test-lock" --agent "$2" --no-lock -- "${@:4}"
