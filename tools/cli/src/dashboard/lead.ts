@@ -46,18 +46,33 @@ export const resolveTeammateIdentity = (rawId: string): TeammateIdentity | undef
 // there is no such ancestor, null when the process table or that ancestor's start time could not be
 // read.
 export const resolveClaudeProcess = (): ClaudeProcess | undefined | null => {
+  const found = resolveClaudeCommand()
+  return found === undefined || found === null
+    ? found
+    : { pid: found.pid, startedAt: found.startedAt }
+}
+
+export interface ClaudeCommand extends ClaudeProcess {
+  // The process's command line as `ps` prints it: argv joined by spaces, unquoted.
+  command: string
+}
+
+// resolveClaudeProcess, with the command line the process was started with. Same undefined and null
+// cases.
+export const resolveClaudeCommand = (): ClaudeCommand | undefined | null => {
   const rows = readProcessRows()
   if (rows === null) {
     return null
   }
 
   const pid = findClaudePid(rows, process.pid)
-  if (pid === undefined) {
+  const row = pid === undefined ? undefined : rows.find((r) => r.pid === pid)
+  if (pid === undefined || row === undefined) {
     return undefined
   }
 
   const startedAt = readProcessStart(pid)
-  return startedAt === null ? null : { pid, startedAt }
+  return startedAt === null ? null : { pid, startedAt, command: row.command }
 }
 
 // Exported for the unit test, which hands it a process table rather than a real one.

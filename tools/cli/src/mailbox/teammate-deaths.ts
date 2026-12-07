@@ -5,10 +5,13 @@ import { resolveClaudeProcess, type ClaudeProcess } from '../dashboard/lead.ts'
 import { tryResolveRawSessionId } from '../dashboard/session-id.ts'
 import { startedTeammatePids } from '../dashboard/teammate-turns.ts'
 import {
+  isConfigured,
   isTeamLive,
   readInProcessTeam,
+  withoutPanes,
   type InProcessMember,
   type InProcessStatus,
+  type PaneRef,
 } from '../dashboard/in-process-team.ts'
 import { parseTeammateArgv, readPsOutput } from '../process-table.ts'
 import {
@@ -175,61 +178,99 @@ export const scanTeammates = (
     return null
   }
 
+  const judged = judgeTeam(rawSessionId, claudeProcess)
+  if (judged.kind === 'empty') {
+    return emptyScan(judged.reason)
+  }
+
+  if (judged.kind === 'dissolved') {
+    return scanRoster(judged.saved, processes, true, inProcessRows(rawSessionId, []))
+  }
+
+  const { config, saved } = judged
+  const roster = rosterOf(config)
+  // Without a Claude process this is the session id's team, which can be an old one, so it
+  // replaces a roster saved from another directory only when it is the newer team.
+  const savedLead = typeof saved === 'object' ? saved.lead : undefined
+  const keepsSaved =
+    claudeProcess === undefined &&
+    !!savedLead &&
+    savedLead.directory !== config.directory &&
+    !(
+      config.config.createdAt !== undefined &&
+      Number.isFinite(config.config.createdAt) &&
+      config.config.createdAt > savedLead.createdAt
+    )
+  // A roster the next scan's loadRoster would reject is not saved: an unusable saved roster stops
+  // that scan before it reads the session id's team. The roster saved before it is removed instead,
+  // so that it is not reported in this team's place once this team is gone.
+  if (!keepsSaved) {
+    if (isRoster(roster)) {
+      saveRoster(roster, rawSessionId)
+    } else {
+      forgetRoster(rawSessionId)
+    }
+  }
+
+  const configured = config.config.members.filter(
+    (m) => m.name !== 'team-lead' && m.backendType === 'in-process'
+  )
+  return scanRoster(
+    roster,
+    processes,
+    false,
+    inProcessRows(rawSessionId, configured, panesOf(config.config.members))
+  )
+}
+
+// What a scan and `paneMembers` both ask first: which team this session has. A team (its config is
+// present and usable), a dissolved one (its config is gone, its roster saved; `complete` is false when
+// `teamsLedBy` could not judge every team, so the team that replaced it may be among those it could
+// not read), or empty with the reason no team could be judged: nothing was ever saved, a config or
+// the teams folder is unusable, more than one team names this process as its lead, or the saved
+// roster is unusable.
+type TeamJudgment =
+  | { kind: 'team'; config: FoundTeam; saved: Roster | 'absent' | 'unusable' }
+  | { kind: 'dissolved'; saved: Roster; complete: boolean }
+  | { kind: 'empty'; reason: EmptyReason }
+
+const judgeTeam = (
+  rawSessionId: string,
+  claudeProcess: ClaudeProcess | undefined
+): TeamJudgment => {
   const saved = loadRoster(rawSessionId)
-  const config = findTeamConfig(rawSessionId, claudeProcess, saved)
+  const teams = claudeProcess === undefined ? undefined : teamsLedBy(claudeProcess)
+  const config = findTeamConfig(rawSessionId, claudeProcess, saved, teams)
   if (config === 'unusable') {
-    return emptyScan('config-unusable')
+    return { kind: 'empty', reason: 'config-unusable' }
   }
 
   if (config === 'multiple') {
-    return emptyScan('multiple-teams')
+    return { kind: 'empty', reason: 'multiple-teams' }
   }
 
   if (config !== 'absent') {
-    const roster = rosterOf(config)
-    // Without a Claude process this is the session id's team, which can be an old one, so it
-    // replaces a roster saved from another directory only when it is the newer team.
-    const savedLead = typeof saved === 'object' ? saved.lead : undefined
-    const keepsSaved =
-      claudeProcess === undefined &&
-      !!savedLead &&
-      savedLead.directory !== config.directory &&
-      !(
-        config.config.createdAt !== undefined &&
-        Number.isFinite(config.config.createdAt) &&
-        config.config.createdAt > savedLead.createdAt
-      )
-    // A roster the next scan's loadRoster would reject is not saved: an unusable saved roster stops
-    // that scan before it reads the session id's team. The roster saved before it is removed instead,
-    // so that it is not reported in this team's place once this team is gone.
-    if (!keepsSaved) {
-      if (isRoster(roster)) {
-        saveRoster(roster, rawSessionId)
-      } else {
-        forgetRoster(rawSessionId)
-      }
-    }
-
-    const configured = config.config.members.filter(
-      (m) => m.name !== 'team-lead' && m.backendType === 'in-process'
-    )
-    return scanRoster(roster, processes, false, inProcessRows(rawSessionId, configured))
+    return { kind: 'team', config, saved }
   }
 
   if (saved === 'absent') {
-    return emptyScan('no-config-no-roster')
+    return { kind: 'empty', reason: 'no-config-no-roster' }
   }
 
   if (saved === 'unusable') {
-    return emptyScan('roster-unusable')
+    return { kind: 'empty', reason: 'roster-unusable' }
   }
 
   // A roster with no `lead` was saved from the session id's team, which is absent here.
   if (saved.lead !== undefined && readTeamConfig(saved.lead.directory) !== 'absent') {
-    return emptyScan('config-unusable')
+    return { kind: 'empty', reason: 'config-unusable' }
   }
 
-  return scanRoster(saved, processes, true, inProcessRows(rawSessionId, []))
+  return {
+    kind: 'dissolved',
+    saved,
+    complete: teams?.complete ?? true,
+  }
 }
 
 // Which of this session's teammates are dead and not yet reported to the lead. Same one-wake-per-
@@ -396,10 +437,11 @@ interface Roster {
 const findTeamConfig = (
   rawSessionId: string,
   claudeProcess: ClaudeProcess | undefined,
-  saved: Roster | 'absent' | 'unusable'
+  saved: Roster | 'absent' | 'unusable',
+  teams: LedTeams | undefined
 ): FoundTeam | 'absent' | 'unusable' | 'multiple' => {
-  if (claudeProcess !== undefined) {
-    const { led, complete } = teamsLedBy(claudeProcess)
+  if (claudeProcess !== undefined && teams !== undefined) {
+    const { led, complete } = teams
     if (led.length > 1) {
       return 'multiple'
     }
@@ -432,10 +474,15 @@ const findTeamConfig = (
   return config.leadSessionId === rawSessionId ? { directory, config } : 'unusable'
 }
 
+interface LedTeams {
+  led: FoundTeam[]
+  complete: boolean
+}
+
 // `complete` is false when the folder or any team config in it could not be used, or a config
 // names this process with a `createdAt` that is present but not a finite number: a team this
 // process leads may then be missing from `led`.
-const teamsLedBy = (claudeProcess: ClaudeProcess): { led: FoundTeam[]; complete: boolean } => {
+const teamsLedBy = (claudeProcess: ClaudeProcess): LedTeams => {
   const directories = teamDirectories()
   const teams = (directories ?? []).map((directory) => ({
     directory,
@@ -512,7 +559,7 @@ const readTeamConfig = (directory: string): TeamConfig | 'absent' | 'unusable' =
 const rosterOf = ({ directory, config }: FoundTeam): Roster => ({
   name: config.name,
   members: config.members
-    .filter((m) => m.name !== 'team-lead' && m.backendType !== 'in-process')
+    .filter(isPaneMember)
     .map((m) => ({ name: m.name, agentId: m.agentId, joinedAt: m.joinedAt })),
   ...(config.leadProcess?.pid !== undefined &&
   Number.isFinite(config.leadProcess.pid) &&
@@ -544,20 +591,27 @@ const scanRoster = (
 // the snapshot's owner is gone, a configured member may still be running under a new Claude process
 // with no wake mod, so its status is unknown and it is `unsynced`, carrying the stale snapshot's
 // agent id and role when it has them. Only a stale-snapshot member the config no longer lists is
-// `lost`. The config records `name@team`, which the snapshot carries as `teammateId`.
+// `lost`. The config records `name@team`, which the snapshot carries as `teammateId`. A teammate the
+// config records as a pane is no row, even where the snapshot lists it: a snapshot with no
+// `paneAgentIds` field was saved with no pane filter and lists them. With no team config there is no
+// pane to name, so the snapshot's members stand; the sync saves none then unless `teamsLedBy` was
+// complete (the teams folder can be listed, every team config in it is usable, and no config naming
+// this process has a `createdAt` that is present but not a finite number).
 const inProcessRows = (
   rawSessionId: string,
-  configured: { name: string; agentId: string }[]
+  configured: { name: string; agentId: string }[],
+  panes: PaneRef[] = []
 ): InProcessRow[] => {
   const snapshot = readInProcessTeam(rawSessionId)
   const live = snapshot !== undefined && isTeamLive(snapshot) ? snapshot : undefined
-  const stale = live === undefined ? (snapshot?.members ?? []) : []
+  const liveMembers = withoutPanes(live?.members ?? [], panes)
+  const stale = live === undefined ? withoutPanes(snapshot?.members ?? [], panes) : []
   const rows: InProcessRow[] = [
-    ...(live?.members ?? []).map((m) => row(m, m.status)),
+    ...liveMembers.map((m) => row(m, m.status)),
     ...stale.filter((m) => !configured.some((c) => isConfigured(m, c))).map((m) => row(m, 'lost')),
   ]
   const unsynced: InProcessRow[] = configured
-    .filter((c) => !(live?.members ?? []).some((m) => isConfigured(m, c)))
+    .filter((c) => !liveMembers.some((m) => isConfigured(m, c)))
     .map((m) => {
       const known = stale.find((s) => isConfigured(s, m))
       return {
@@ -571,9 +625,40 @@ const inProcessRows = (
   return [...rows, ...unsynced]
 }
 
-// A snapshot member is the configured one by `teammateId`, or by name when it carries none.
-const isConfigured = (m: InProcessMember, c: { name: string; agentId: string }): boolean =>
-  m.teammateId === undefined ? m.name === c.name : m.teammateId === c.agentId
+/**
+ * The members this session's team config records with any backend but `in-process`: they run as
+ * processes of their own and the scan above judges them, but the wake mod's agent list can show them
+ * as in-process teammates too. An absent or unrecognized backend counts as a pane member, as in the
+ * scan. It maps the scan's own answer (`judgeTeam`): the team's panes when it has a team, empty when
+ * it has none (nothing saved, or the team dissolved while `teamsLedBy` is complete), and
+ * undefined for every other answer: the team config could not be judged, so which members are panes
+ * cannot be told. Those are the scan's `emptyReason`s `config-unusable`, `multiple-teams` and
+ * `roster-unusable`, and a dissolved team while `teamsLedBy` is incomplete (the teams folder cannot
+ * be listed, a team config in it is unusable, or a config naming this process has a `createdAt`
+ * that is present but not a finite number), since the team that replaced it may be one of those.
+ */
+export const paneMembers = (
+  rawSessionId: string,
+  claudeProcess: ClaudeProcess
+): PaneRef[] | undefined => {
+  const judged = judgeTeam(rawSessionId, claudeProcess)
+  if (judged.kind === 'team') {
+    return panesOf(judged.config.config.members)
+  }
+
+  if (judged.kind === 'dissolved') {
+    return judged.complete ? [] : undefined
+  }
+
+  return judged.reason === 'no-config-no-roster' ? [] : undefined
+}
+
+// The members a pid can be read for: every member but the team lead, and any marked in-process.
+const isPaneMember = (m: { name: string; backendType?: string }): boolean =>
+  m.name !== 'team-lead' && m.backendType !== 'in-process'
+
+const panesOf = (members: { name: string; agentId: string; backendType?: string }[]): PaneRef[] =>
+  members.filter(isPaneMember).map((m) => ({ name: m.name, agentId: m.agentId }))
 
 const row = (m: InProcessMember, status: InProcessRow['status']): InProcessRow => ({
   name: m.name,

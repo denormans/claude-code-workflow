@@ -14,6 +14,7 @@ import {
 } from '../mailbox/failed-turn.ts'
 import { runStopGate } from '../mailbox/stop-gate.ts'
 import { runTeammates } from '../mailbox/teammate-deaths.ts'
+import { runRecordTeammateSettings, runTeammateMode } from '../mailbox/teammate-mode.ts'
 
 const sessionFlag = {
   kind: 'parsed' as const,
@@ -62,6 +63,32 @@ const teammatesCommand = buildCommand({
   parameters: { flags: { session: sessionFlag }, positional: { kind: 'tuple', parameters: [] } },
   func(flags: { session?: string }) {
     runTeammates(flags.session)
+  },
+})
+
+const teammateModeCommand = buildCommand({
+  docs: {
+    brief:
+      'Print the teammate mode this session runs under, as JSON { mode, source }; exit 3 naming the source that could not be read. --record saves the merged teammateMode setting from stdin (called by the wake mod)',
+  },
+  parameters: {
+    flags: {
+      session: sessionFlag,
+      record: {
+        kind: 'boolean',
+        brief: 'Save { "teammateMode": <value or null> } from stdin for this Claude process',
+        optional: true,
+      },
+    },
+    positional: { kind: 'tuple', parameters: [] },
+  },
+  func(flags: { session?: string; record?: boolean }) {
+    if (flags.record === true) {
+      runRecordTeammateSettings(flags.session, readFileSync(0, 'utf8'))
+      return
+    }
+
+    runTeammateMode(flags.session)
   },
 })
 
@@ -242,6 +269,7 @@ export const mailboxRoutes = buildRouteMap({
     check: checkCommand,
     'stop-gate': stopGateCommand,
     teammates: teammatesCommand,
+    'teammate-mode': teammateModeCommand,
     'turn-failed': turnFailedCommand,
     'turn-started': turnStartedCommand,
     'turn-succeeded': turnSucceededCommand,

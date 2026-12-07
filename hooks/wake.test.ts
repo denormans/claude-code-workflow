@@ -1833,6 +1833,77 @@ test('a run is told while the lead’s turn is running', async ($, on) => {
   expect(runs.notified).toEqual([RUN_ID])
 })
 
+test('the teammate mode setting is recorded at start and again only when it or the session changes', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  let setting: { teammateMode?: 'tmux' } = { teammateMode: 'tmux' }
+  let sessionId = 'sess-1'
+  let recordExit = 0
+  const records: { argv: string[]; stdin: unknown }[] = []
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.id', () => answer(sessionId))
+  on('settings.read', () => answer(setting))
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'teammate-mode') {
+      records.push({ argv: [...e.argv].slice(1), stdin: e.init?.stdin })
+      return answer({ exitCode: recordExit, stdout: '', stderr: '' })
+    }
+
+    return answer({ exitCode: 0, stdout: e.argv[1] === 'agent-runs' ? '[]' : '', stderr: '' })
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  expect(records).toEqual([
+    {
+      argv: ['teammate-mode', '--record', '--session', 'sess-1'],
+      stdin: '{"teammateMode":"tmux"}',
+    },
+  ])
+
+  await clock.advance(TICK_MS)
+  expect(records.length).toBe(1)
+
+  setting = {}
+  await clock.advance(TICK_MS)
+  expect(records.length).toBe(2)
+  expect(records[1]?.stdin).toBe('{"teammateMode":null}')
+
+  sessionId = 'sess-2'
+  recordExit = 1
+  await clock.advance(TICK_MS)
+  expect(records.length).toBe(3)
+  expect(records[2]?.argv).toEqual(['teammate-mode', '--record', '--session', 'sess-2'])
+
+  recordExit = 0
+  await clock.advance(TICK_MS)
+  expect(records.length).toBe(4)
+
+  await clock.advance(TICK_MS)
+  expect(records.length).toBe(4)
+})
+
+test('a session with nobody at the prompt still records the teammate mode setting', async ($, on) => {
+  mock.store(on)
+  const records: { argv: string[]; stdin: unknown }[] = []
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.id', () => answer('sess-1'))
+  on('settings.read', () => answer({ teammateMode: 'tmux' }))
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'teammate-mode') {
+      records.push({ argv: [...e.argv].slice(1), stdin: e.init?.stdin })
+    }
+
+    return answer({ exitCode: 0, stdout: '', stderr: '' })
+  })
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+
+  expect(records).toEqual([
+    {
+      argv: ['teammate-mode', '--record', '--session', 'sess-1'],
+      stdin: '{"teammateMode":"tmux"}',
+    },
+  ])
+})
+
 test('parseAgentRuns drops a finished entry with no integer exit code', () => {
   const listed = parseAgentRuns(
     JSON.stringify([

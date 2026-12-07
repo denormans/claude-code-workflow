@@ -92,7 +92,7 @@ The worktree is where the symlinked `node_modules` appears.
 ### 5. Register Repo-Root Trust
 
 Claude Code stops its trust ancestor-walk at the enclosing git repo root, so a trusted directory
-*above* the repo does not cover the repo or its worktrees. A teammate spawned into an unregistered
+*above* the repo does not cover the repo or its worktrees. A pane teammate spawned into an unregistered
 worktree — or, when no worktree path is passed at spawn time, into an unregistered launch dir —
 stops on the trust dialog in a pane nobody is watching. Register the root before anything is spawned
 there:

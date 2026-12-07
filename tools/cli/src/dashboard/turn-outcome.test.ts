@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 
 import { runTurnEnd, runTurnStart, turnMessage } from './turn-outcome.ts'
 import { loadRegistry, upsertRegistryNode } from './registry.ts'
-import { teammateTurnEnded, teammateTurnStarted } from './teammate-turns.ts'
+import { leadStopped, teammateTurnEnded, teammateTurnStarted } from './teammate-turns.ts'
 import { sessionGlobalScope, storePath } from '../workflow-store/store.ts'
 import { getRequestedExitCode, setRequestedExitCode } from '../runtime-exit-code.ts'
 
@@ -187,6 +187,70 @@ test('a lead’s failed turn is recorded while its teammate is busy', () => {
   assert.ok(
     readCalls().includes('session turn --id leaf-1 --outcome failed --message=server_error')
   )
+})
+
+const failedCall = (leaf: string): string =>
+  `session turn --id ${leaf} --outcome failed --message=server_error`
+
+test('a lead’s failed outcome the board did not take is written again on the next teammate turn change', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstFailedStub()
+
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+  startBusyTeammate()
+  endBusyTeammate()
+
+  assert.deepEqual(readCalls(), [`failed: ${failedCall('leaf-1')}`, failedCall('leaf-1')])
+})
+
+test('a lead’s failed outcome the board did not take is written again when a finished record exists', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstFailedStub()
+
+  runTurnEnd(undefined, 'finished', JSON.stringify({ last_assistant_message: 'done' }))
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+  startBusyTeammate()
+  endBusyTeammate()
+
+  assert.deepEqual(readCalls(), [
+    'session turn --id leaf-1 --outcome finished --message=done',
+    `failed: ${failedCall('leaf-1')}`,
+    failedCall('leaf-1'),
+  ])
+})
+
+test('a lead’s failed outcome that one of two leaves did not take is written again on both', () => {
+  registerLeaves(['leaf-1', 'leaf-2'])
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstFailedStub('leaf-2')
+
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+  startBusyTeammate()
+  endBusyTeammate()
+
+  assert.deepEqual(readCalls(), [
+    failedCall('leaf-1'),
+    `failed: ${failedCall('leaf-2')}`,
+    failedCall('leaf-1'),
+    failedCall('leaf-2'),
+  ])
+})
+
+test('a lead’s failed outcome the board took is not written again on a teammate turn change', () => {
+  registerLeaves(['leaf-1'])
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+
+  runTurnEnd(undefined, 'failed', JSON.stringify({ error: 'server_error' }))
+  leadStopped(rawId, [SHELL_TASK])
+  startBusyTeammate()
+  endBusyTeammate()
+
+  const waitTasks = `session wait --id leaf-1 --tasks ${JSON.stringify([SHELL_TASK])}`
+  assert.deepEqual(readCalls(), [
+    failedCall('leaf-1'),
+    waitTasks,
+    'session wait --id leaf-1 --clear',
+    waitTasks,
+  ])
 })
 
 test('turn-end from an in-process subagent records nothing', () => {
@@ -382,6 +446,7 @@ const writeLonePsStub = (dir: string): string => {
 }
 
 const BUSY_START = '2026-11-24T10:00:00.000Z'
+const SHELL_TASK = { type: 'shell', label: 'pnpm test' }
 
 const readTeammateTurns = (): Record<string, { startedAt: string; endedAt?: string }> =>
   JSON.parse(readFileSync(storePath(sessionGlobalScope(rawId), 'teammate-turns.json'), 'utf8'))
@@ -443,6 +508,32 @@ const writeLoggingStub = (exitCode: number): string => {
       '  echo \'{"id":"conv-node","parentId":null,"lifecycle":"active"}\'; exit 0',
       'fi',
       `exit ${exitCode}`,
+      '',
+    ].join('\n')
+  )
+  chmodSync(path, 0o755)
+  return path
+}
+
+// The logging stub, except that the first `failed` outcome write it gets fails, or, given `leaf`,
+// the first one for that leaf: it is logged with a `failed: ` prefix and exits 1, standing in for a
+// board write that did not land.
+const writeFailFirstFailedStub = (leaf?: string): string => {
+  const path = join(tmpDir, 'ai-workflow-app')
+  const log = JSON.stringify(join(tmpDir, 'calls.log'))
+  const failedOnce = JSON.stringify(join(tmpDir, 'failed-write-failed-once'))
+  const onLeaf = leaf === undefined ? '' : ` && [[ " $* " == *" --id ${leaf} "* ]]`
+  writeFileSync(
+    path,
+    [
+      '#!/usr/bin/env bash',
+      `if [[ " $* " == *" --outcome failed "* ]]${onLeaf} && [ ! -e ${failedOnce} ]; then`,
+      `  : > ${failedOnce}`,
+      `  echo "failed: $*" >> ${log}`,
+      '  exit 1',
+      'fi',
+      `echo "$*" >> ${log}`,
+      'exit 0',
       '',
     ].join('\n')
   )

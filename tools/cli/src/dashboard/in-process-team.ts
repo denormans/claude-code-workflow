@@ -41,14 +41,26 @@ export interface InProcessMember {
   // The failed turns the mod has not yet had saved, one token each. A token this member's saved
   // snapshot lacks is a new failure, whatever the member's status is now.
   failedSeqs?: number[]
-  // The lead sent it a shutdown request, so its departure is planned and is not reported.
+  // The lead sent it a shutdown request, so its departure is reported as `shutdown`, not `stopped`.
   shutdownRequested?: boolean
+}
+
+// A teammate the team config records with a backend other than `in-process`.
+export interface PaneRef {
+  name: string
+  agentId: string
 }
 
 export interface InProcessTeam {
   owner: ClaudeProcess
   seq: number
   members: InProcessMember[]
+  // The agent ids of the members the wake mod's agent list showed while the team config recorded
+  // them as panes. Kept by the CLI across syncs from the same owner and reset when the owner changes,
+  // so a pane stays out of the in-process view after the harness clears its config row and the team
+  // directory, while a later teammate that reuses its name has another agent id and is listed. Only
+  // the sync reads it: it keeps these members out of `members`, and the readers trust that.
+  paneAgentIds?: string[]
   // Departures not yet delivered, and delivered ones until the next sync drops them.
   reports: InProcessReport[]
   // The highest failure token reported for each agent, kept by the CLI across syncs and never sent by
@@ -66,7 +78,7 @@ export interface InProcessReport {
   agentId: string
   name: string
   role: string
-  kind: 'failed' | 'stopped'
+  kind: 'failed' | 'stopped' | 'shutdown'
   at: string
 }
 
@@ -83,12 +95,43 @@ export const readInProcessTeam = (leadId: string): InProcessTeam | undefined => 
   }
 
   const reports = 'reports' in parsed && Array.isArray(parsed.reports) ? parsed.reports : []
+  const paneAgentIds =
+    'paneAgentIds' in parsed && Array.isArray(parsed.paneAgentIds) ? parsed.paneAgentIds : []
+
   return {
     ...parsed,
     reports: reports.filter(isReport),
     reportedThrough: validMarks('reportedThrough' in parsed ? parsed.reportedThrough : undefined),
+    paneAgentIds: paneAgentIds.filter((id): id is string => typeof id === 'string'),
   }
 }
+
+/** A snapshot member is the configured one by `teammateId`, or by name when it carries none. */
+export const isConfigured = (m: InProcessMember, c: PaneRef): boolean =>
+  m.teammateId === undefined ? m.name === c.name : m.teammateId === c.agentId
+
+/**
+ * The in-process view of a list that can show panes too: the members that are neither one the config
+ * records as a pane nor one whose agent id is in `paneAgentIds`.
+ */
+export const withoutPanes = (
+  members: InProcessMember[],
+  panes: PaneRef[],
+  paneAgentIds: string[] = []
+): InProcessMember[] =>
+  members.filter((m) => !paneAgentIds.includes(m.agentId) && !panes.some((p) => isConfigured(m, p)))
+
+/** `known` and the agent ids of the `members` that `panes` records as panes, each id once. */
+export const paneAgentIdsOf = (
+  members: InProcessMember[],
+  panes: PaneRef[],
+  known: string[]
+): string[] => [
+  ...new Set([
+    ...known,
+    ...members.filter((m) => panes.some((p) => isConfigured(m, p))).map((m) => m.agentId),
+  ]),
+]
 
 export const writeInProcessTeam = (leadId: string, team: InProcessTeam): void =>
   atomicWrite(storePath(sessionGlobalScope(leadId), TEAM_FILE), `${JSON.stringify(team)}\n`)
@@ -110,7 +153,8 @@ export const isTeamLive = (team: InProcessTeam): boolean => isOwnerAlive(team.ow
  * snapshot reads as none, so an unknown snapshot never grants the lead a wait.
  */
 export const busyInProcessLabels = (leadId: string): string[] => {
-  const members = liveInProcessTeam(leadId)?.members ?? []
+  const team = liveInProcessTeam(leadId)
+  const members = team?.members ?? []
   if (members.length === 0) {
     return []
   }
@@ -123,9 +167,10 @@ export const busyInProcessLabels = (leadId: string): string[] => {
 
 /**
  * What the sync numbered `seq` from the same owner reports, comparing the saved members with the new
- * ones: a member that left without a shutdown request is `stopped`, and each failure token a member
- * carries above its agent's mark in `reportedThrough` is `failed`. Returns the reports and the marks
- * raised to the highest token each agent has now reported.
+ * ones: a member that left with no shutdown request recorded by the wake mod is `stopped`, one that
+ * left with a request recorded is `shutdown`, and each failure token a member carries above its agent's mark in
+ * `reportedThrough` is `failed`. Returns the reports and the marks raised to the highest token each
+ * agent has now reported.
  */
 export const departures = (
   saved: InProcessMember[],
@@ -136,8 +181,10 @@ export const departures = (
 ): { reports: InProcessReport[]; reportedThrough: Record<string, number> } => {
   const nextIds = new Set(next.map((member) => member.agentId))
   const stopped = saved
-    .filter((member) => !nextIds.has(member.agentId) && member.shutdownRequested !== true)
-    .map((member) => report(member, 'stopped', at, seq))
+    .filter((member) => !nextIds.has(member.agentId))
+    .map((member) =>
+      report(member, member.shutdownRequested === true ? 'shutdown' : 'stopped', at, seq)
+    )
   const marks = Object.assign(emptyMarks(), reportedThrough)
   const failed = next.flatMap((member) => {
     const mark = Object.hasOwn(reportedThrough, member.agentId)
@@ -206,18 +253,25 @@ export const takeInProcessReports = (
   })
 
 export const formatInProcessReport = (entry: InProcessReport): string =>
-  entry.kind === 'failed'
-    ? `[team] in-process-teammate-failed ${entry.name} — ${entry.agentId} (${entry.role}) ended a ` +
-      `turn with an error at ${entry.at}. Its work may be unfinished: ask it where it got to with ` +
-      `SendMessage. If no answer arrives, replace it, then run \`mailbox teammates\` and confirm ` +
-      `the replacement's inProcess row shows running or idle. If the row is missing or unsynced, ` +
-      `post a board blocker naming the teammate.`
-    : `[team] in-process-teammate-stopped ${entry.name} — ${entry.agentId} (${entry.role}) left ` +
-      `the team at ${entry.at} without a shutdown request: it was stopped from the agent panel or ` +
-      `by TaskStop, or it ended on its own. Nothing more can arrive from it. If you have already ` +
-      `replaced it, start nothing new. Otherwise, if its work is unfinished, respawn it, then run ` +
-      `\`mailbox teammates\` and confirm the replacement's inProcess row shows running or idle. If ` +
-      `the row is missing or unsynced, post a board blocker naming the teammate.`
+  entry.kind === 'shutdown'
+    ? `[team] in-process-teammate-shutdown ${entry.name} — ${entry.agentId} (${entry.role}) left ` +
+      `the team at ${entry.at} after a shutdown request. Follow Team Dispatch step 9, "Shutting ` +
+      `down an in-process teammate": a report that arrives first, with no blocker open, means run ` +
+      `that check, and its result decides. A shutdown that already concluded as ended needs ` +
+      `nothing, and while a board blocker for the shutdown is open, a report whose check now ` +
+      `passes ends it.`
+    : entry.kind === 'failed'
+      ? `[team] in-process-teammate-failed ${entry.name} — ${entry.agentId} (${entry.role}) ended ` +
+        `a turn with an error at ${entry.at}. A failed turn is not a shutdown. Follow Team ` +
+        `Dispatch step 9, "Check each teammate before its first brief" and "Shutting down an ` +
+        `in-process teammate", and the reference's in-process-teammate-failed row.`
+      : `[team] in-process-teammate-stopped ${entry.name} — ${entry.agentId} (${entry.role}) ` +
+        `left the team at ${entry.at}, and the wake mod had no record of a shutdown request. It ` +
+        `was stopped from outside, it ended on its own, or it acted on a request the wake mod ` +
+        `did not see. Nothing more can arrive from it. If you had asked it to shut down, this is ` +
+        `its shutdown report: follow Team Dispatch step 9, "Shutting down an in-process ` +
+        `teammate". Otherwise follow step 9, "Check each teammate before its first brief", and ` +
+        `the reference's in-process-teammate-stopped row.`
 
 const report = (
   member: InProcessMember,
@@ -320,7 +374,7 @@ const isReport = (value: unknown): value is InProcessReport =>
   typeof value.agentId === 'string' &&
   typeof value.name === 'string' &&
   typeof value.role === 'string' &&
-  (value.kind === 'failed' || value.kind === 'stopped') &&
+  (value.kind === 'failed' || value.kind === 'stopped' || value.kind === 'shutdown') &&
   typeof value.at === 'string'
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

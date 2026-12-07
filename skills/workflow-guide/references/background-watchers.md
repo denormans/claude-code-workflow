@@ -30,6 +30,9 @@ A description that only restates the command (`gh pr checks --watch`) or names n
 (`Wait for CI`, `Background job`) does not meet this. Use the real PR, branch or feature names. A
 template's `<placeholder>` left unfilled in a description is the same failure.
 
+An in-process teammate starts a background command only through `test-lock --agent` or
+`agent-run --agent` (`skills/workflow-guide/contract.md` *Tests take turns*), and has no Monitor.
+
 ## Start every watcher with the longest timeout
 
 Start a watcher with the Bash tool using `run_in_background: true` **and** `timeout: 2147483647`,

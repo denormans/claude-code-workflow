@@ -346,6 +346,126 @@ test('a second busy teammate keeps the outcome withheld until the last one ends'
   assert.deepEqual(readCalls().slice(2), [FINISHED_CALL])
 })
 
+test('a restored outcome the board did not take is written again on the next teammate turn end', () => {
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  leadTurnFinished(leadId, 'done')
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstTurnStub()
+
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+
+  assert.deepEqual(readCalls(), [`failed: ${FINISHED_CALL}`, FINISHED_CALL])
+})
+
+test('a withholding clear the board did not take is sent again on the next busy re-record', () => {
+  const mate2: TeammateIdentity = { ...aliveIdentity(), label: 'impl-2' }
+  leadTurnFinished(leadId, 'done')
+  const { boardAt } = readFinishedFile()
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstTurnStub()
+
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  const { boardAt: retryBoardAt } = readFinishedFile()
+  teammateTurnStarted(leadId, 'mate-2', mate2, STARTED)
+
+  assert.deepEqual(readCalls(), [
+    FINISHED_CALL,
+    `failed: ${clearCall(boardAt)}`,
+    clearCall(retryBoardAt),
+  ])
+})
+
+const LEAF_2 = 'lead-leaf-2'
+
+const addSecondLeaf = (): void =>
+  upsertRegistryNode(leadId, {
+    internalId: LEAF_2,
+    externalId: `${leadId}_4567cdef`,
+    key: null,
+    parentId: null,
+  })
+
+const onLeaf2 = (call: string): string => call.replace('--id lead-leaf ', `--id ${LEAF_2} `)
+
+test('a clear that failed on one leaf is followed by a restore on every leaf when the teammate ends', () => {
+  addSecondLeaf()
+  leadTurnFinished(leadId, 'done')
+  const { boardAt } = readFinishedFile()
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstTurnStub(LEAF_2)
+
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+
+  assert.deepEqual(readCalls(), [
+    FINISHED_CALL,
+    onLeaf2(FINISHED_CALL),
+    clearCall(boardAt),
+    `failed: ${onLeaf2(clearCall(boardAt))}`,
+    FINISHED_CALL,
+    onLeaf2(FINISHED_CALL),
+  ])
+})
+
+test('a restore that failed on one leaf is followed by a clear on every leaf when a teammate starts', () => {
+  addSecondLeaf()
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  leadTurnFinished(leadId, 'done')
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstTurnStub(LEAF_2)
+
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+  const { boardAt } = readFinishedFile()
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), LATER_THAN_ANY_END)
+
+  assert.deepEqual(readCalls(), [
+    FINISHED_CALL,
+    `failed: ${onLeaf2(FINISHED_CALL)}`,
+    clearCall(boardAt),
+    onLeaf2(clearCall(boardAt)),
+  ])
+})
+
+test('a finished outcome that failed on one leaf at rest is cleared on every leaf when a teammate starts', () => {
+  addSecondLeaf()
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstTurnStub(LEAF_2)
+
+  leadTurnFinished(leadId, 'done')
+  const { boardAt } = readFinishedFile()
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+
+  assert.deepEqual(readCalls(), [
+    FINISHED_CALL,
+    `failed: ${onLeaf2(FINISHED_CALL)}`,
+    clearCall(boardAt),
+    onLeaf2(clearCall(boardAt)),
+  ])
+})
+
+test('a clear the board did not take stays unsettled when the lead finishes again while the teammate is busy', () => {
+  const mate2: TeammateIdentity = { ...aliveIdentity(), label: 'impl-2' }
+  leadTurnFinished(leadId, 'done')
+  const { boardAt } = readFinishedFile()
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstTurnStub()
+
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  leadTurnFinished(leadId, 'again')
+  const { boardAt: retryBoardAt } = readFinishedFile()
+  teammateTurnStarted(leadId, 'mate-2', mate2, STARTED)
+
+  assert.deepEqual(readCalls(), [
+    FINISHED_CALL,
+    `failed: ${clearCall(boardAt)}`,
+    clearCall(retryBoardAt),
+  ])
+})
+
+test('a finished outcome the board did not take at rest is written by the next re-record', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeFailFirstTurnStub()
+
+  leadTurnFinished(leadId, 'done')
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+
+  assert.deepEqual(readCalls(), [`failed: ${FINISHED_CALL}`, FINISHED_CALL])
+})
+
 test('a turn start forgets an older finished outcome, so a later teammate start clears nothing', () => {
   leadTurnFinished(leadId, 'done')
   forgetLeadStopTasks(leadId, LATER_THAN_ANY_END)
@@ -370,22 +490,22 @@ test('an unparseable finished-outcome file reads as absent and clears no outcome
   ])
 })
 
+const FAILED_CALL = 'session turn --id lead-leaf --outcome failed --message=boom'
+
 test('a turn start forgets an older failed marker and a later finished turn removes it', () => {
   const scope = sessionGlobalScope(leadId)
   const failedFile = storePath(scope, 'failed-outcome.json')
 
-  leadTurnFailed(leadId, 'boom', () => {})
+  leadTurnFailed(leadId, 'boom')
   assert.equal(JSON.parse(readFileSync(failedFile, 'utf8')).message, 'boom')
   forgetLeadStopTasks(leadId, LATER_THAN_ANY_END)
   assert.equal(existsSync(failedFile), false)
 
-  leadTurnFailed(leadId, 'boom', () => {})
+  leadTurnFailed(leadId, 'boom')
   leadTurnFinished(leadId, 'done')
   assert.equal(existsSync(failedFile), false)
-  assert.deepEqual(readCalls(), [FINISHED_CALL])
+  assert.deepEqual(readCalls(), [FAILED_CALL, FAILED_CALL, FINISHED_CALL])
 })
-
-const FAILED_CALL = 'session turn --id lead-leaf --outcome failed --message=boom'
 
 test('a failed turn end that cannot claim the lock still ends as the last write when a held restore finishes after it', async () => {
   leadTurnFinished(leadId, 'done')
@@ -411,6 +531,28 @@ test('a failed turn end that cannot claim the lock still ends as the last write 
   )
 
   assert.deepEqual(log, [FAILED_CALL, clearCall(boardAt), FAILED_CALL])
+})
+
+test('a failed turn end that cannot claim the lock leaves its marker when a held retry of an older marker finishes after it', async () => {
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  const failedFile = storePath(sessionGlobalScope(leadId), 'failed-outcome.json')
+  writeFileSync(
+    failedFile,
+    `${JSON.stringify({ at: '2026-11-24T09:00:00.000Z', message: 'older', unsettled: true })}\n`
+  )
+
+  const log = await failedTurnEndWhileHolderBlocked(
+    `import { teammateTurnEnded } from '${teammateTurnsModule}'
+     teammateTurnEnded(process.argv[1], 'mate-1',
+       { leadSessionId: process.argv[1], label: 'impl', pid: Number(process.argv[2]) })`
+  )
+
+  const { message, unsettled } = JSON.parse(readFileSync(failedFile, 'utf8'))
+  assert.deepEqual({ message, unsettled }, { message: 'boom', unsettled: true })
+  assert.deepEqual(log, [
+    FAILED_CALL,
+    'session turn --id lead-leaf --outcome failed --message=older',
+  ])
 })
 
 const teammateTurnsModule = new URL('./teammate-turns.ts', import.meta.url).href
@@ -601,6 +743,32 @@ const writeLoggingStub = (): string => {
     [
       '#!/usr/bin/env bash',
       `echo "$*" >> ${JSON.stringify(join(tmpDir, 'calls.log'))}`,
+      'exit 0',
+      '',
+    ].join('\n')
+  )
+  chmodSync(path, 0o755)
+  return path
+}
+
+// The logging stub, except that the first `session turn` call it gets fails, or, given `leaf`, the
+// first one for that leaf: it is logged with a `failed: ` prefix and exits 1, standing in for a
+// board write that did not land.
+const writeFailFirstTurnStub = (leaf?: string): string => {
+  const path = join(tmpDir, 'ai-workflow-app')
+  const log = JSON.stringify(join(tmpDir, 'calls.log'))
+  const failedOnce = JSON.stringify(join(tmpDir, 'turn-failed-once'))
+  const onLeaf = leaf === undefined ? '' : ` && [[ " $* " == *" --id ${leaf} "* ]]`
+  writeFileSync(
+    path,
+    [
+      '#!/usr/bin/env bash',
+      `if [ "$1 $2" = "session turn" ]${onLeaf} && [ ! -e ${failedOnce} ]; then`,
+      `  : > ${failedOnce}`,
+      `  echo "failed: $*" >> ${log}`,
+      '  exit 1',
+      'fi',
+      `echo "$*" >> ${log}`,
       'exit 0',
       '',
     ].join('\n')

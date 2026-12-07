@@ -431,6 +431,22 @@ test('check prints each queued in-process report once', () => {
         kind: 'stopped',
         at: '2026-12-04T10:00:00.000Z',
       },
+      {
+        id: '2:bmate-0123456789abcdef:failed',
+        agentId: 'bmate-0123456789abcdef',
+        name: 'other',
+        role: 'workflow:implementer',
+        kind: 'failed',
+        at: '2026-12-04T10:01:00.000Z',
+      },
+      {
+        id: '2:cmate-0123456789abcdef:shutdown',
+        agentId: 'cmate-0123456789abcdef',
+        name: 'third',
+        role: 'workflow:implementer',
+        kind: 'shutdown',
+        at: '2026-12-04T10:02:00.000Z',
+      },
     ],
   })
 
@@ -440,11 +456,22 @@ test('check prints each queued in-process report once', () => {
   assert.equal(
     first,
     '[team] in-process-teammate-stopped mate — amate-0123456789abcdef (workflow:implementer) left ' +
-      'the team at 2026-12-04T10:00:00.000Z without a shutdown request: it was stopped from the ' +
-      'agent panel or by TaskStop, or it ended on its own. Nothing more can arrive from it. If you ' +
-      'have already replaced it, start nothing new. Otherwise, if its work is unfinished, respawn ' +
-      "it, then run `mailbox teammates` and confirm the replacement's inProcess row shows running " +
-      'or idle. If the row is missing or unsynced, post a board blocker naming the teammate.\n'
+      'the team at 2026-12-04T10:00:00.000Z, and the wake mod had no record of a shutdown ' +
+      'request. It was stopped from outside, it ended on its own, or it acted on a request the ' +
+      'wake mod did not see. Nothing more can arrive from it. If you had asked it to shut ' +
+      'down, this is its shutdown report: follow Team Dispatch step 9, "Shutting down an ' +
+      'in-process teammate". Otherwise follow step 9, "Check each teammate before its first ' +
+      'brief", and the reference\'s in-process-teammate-stopped row.\n' +
+      '[team] in-process-teammate-failed other — bmate-0123456789abcdef (workflow:implementer) ' +
+      'ended a turn with an error at 2026-12-04T10:01:00.000Z. A failed turn is not a shutdown. ' +
+      'Follow Team Dispatch step 9, "Check each teammate before its first brief" and "Shutting ' +
+      'down an in-process teammate", and the reference\'s in-process-teammate-failed row.\n' +
+      '[team] in-process-teammate-shutdown third — cmate-0123456789abcdef (workflow:implementer) ' +
+      'left the team at 2026-12-04T10:02:00.000Z after a shutdown request. Follow Team Dispatch ' +
+      'step 9, "Shutting down an in-process teammate": a report that arrives first, with no ' +
+      'blocker open, means run that check, and its result decides. A shutdown that already ' +
+      'concluded as ended needs nothing, and while a board blocker for the shutdown is open, ' +
+      'a report whose check now passes ends it.\n'
   )
   assert.equal(second, '')
 })

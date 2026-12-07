@@ -1,4 +1,4 @@
-import { test, beforeEach, afterEach } from 'node:test'
+import { test, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   mkdtempSync,
@@ -10,6 +10,7 @@ import {
   existsSync,
   symlinkSync,
 } from 'node:fs'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -26,6 +27,7 @@ import {
   scanTeammatesNeverStarted,
   recordTeammatesNeverStartedReported,
   formatTeammateNeverStarted,
+  paneMembers,
   parseAgentProcesses,
   SPAWN_GRACE_MS,
   type RunningAgent,
@@ -1133,6 +1135,31 @@ test('unrelated torn config: a led team that is gone still reports its saved ros
   })
 })
 
+test('paneMembers judges a gone team from one read of the teams: a config torn on that read leaves it unjudged', () => {
+  writeLiveTeam(CLAUDE.startedAt)
+  scanTeammates(RAW, [], CLAUDE)
+  removeTeam(LIVE_LEAD_ID)
+  writeUnrelatedTornTeam()
+  const tornPath = join(tmpDir, 'teams', 'session-77777777', 'config.json')
+  const nodeFs = createRequire(import.meta.url)('node:fs')
+  const realRead = nodeFs.readFileSync
+  let reads = 0
+  // The config is whole from its second read on, so only a second listing of the teams would see it so.
+  mock.method(nodeFs, 'readFileSync', (path: unknown, ...rest: unknown[]) =>
+    path === tornPath && ++reads > 1
+      ? '{"name":"session-77777777","members":[]}'
+      : realRead.call(nodeFs, path, ...rest)
+  )
+  syncBuiltinESMExports()
+
+  try {
+    assert.equal(paneMembers(RAW, CLAUDE), undefined)
+  } finally {
+    mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+})
+
 test('unrelated torn config: the matching live team is still read', () => {
   writeLiveTeam(CLAUDE.startedAt)
   writeUnrelatedTornTeam()
@@ -1651,6 +1678,51 @@ test('teammates lists a live snapshot’s in-process members with their status',
     },
   ])
   assert.deepEqual(scan?.members, [])
+})
+
+test('a pane teammate the wake mod lists gets no in-process row, and an in-process one still does', () => {
+  const pane = {
+    agentId: 'apane-0123456789abcdef',
+    teammateId: 'pane@session-abcdef12',
+    name: 'pane',
+    role: 'workflow:implementer',
+    status: 'running' as const,
+  }
+  writeTeam(RAW, [
+    mateConfigured,
+    {
+      name: 'pane',
+      agentId: 'pane@session-abcdef12',
+      joinedAt: NOW - 6 * 60_000,
+      backendType: 'tmux',
+    },
+  ])
+  writeInProcessTeam(RAW, {
+    owner: liveOwner(),
+    seq: 1,
+    members: [snapshotMember, pane],
+    reports: [],
+  })
+
+  assert.deepEqual(
+    scanTeammates(RAW, [])?.inProcess.map((r) => r.name),
+    ['mate']
+  )
+})
+
+test('paneMembers names every member the config records with a backend other than in-process', () => {
+  writeTeam(RAW, [
+    mateConfigured,
+    { name: 'a', agentId: 'a@session-abcdef12', joinedAt: NOW, backendType: 'tmux' },
+    { name: 'b', agentId: 'b@session-abcdef12', joinedAt: NOW, backendType: 'iterm2' },
+    { name: 'c', agentId: 'c@session-abcdef12', joinedAt: NOW, backendType: undefined },
+    { name: 'd', agentId: 'd@session-abcdef12', joinedAt: NOW, backendType: 'something-new' },
+  ])
+
+  assert.deepEqual(
+    paneMembers(RAW, liveOwner())?.map((m) => m.name),
+    ['a', 'b', 'c', 'd']
+  )
 })
 
 test('a live member without a teammateId is the configured member of its name, in one row', () => {

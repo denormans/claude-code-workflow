@@ -16,8 +16,13 @@ Everything below is needed for a run with no optional integration configured:
 - **Claude Code 2.1.290 or newer.**
 - **Agent teams turned on.** Set `"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"` in the `env` block
   of `~/.claude/settings.json`.
-- **tmux or iTerm2.** Each teammate runs in its own pane. Team dispatch stops rather than run a
-  team you can't see.
+- **tmux or iTerm2, only for pane teammates.** With `teammateMode` (or `--teammate-mode`) set to
+  `tmux` or `iterm2`, each teammate runs in its own pane, and team dispatch stops if one can't get
+  one. `tmux` needs tmux installed on `PATH`, not a session already inside it, and `iterm2` needs
+  the session inside iTerm2 with `it2` on `PATH`. With `in-process`, the default, teammates run
+  inside your session and need neither. With `auto`, Claude Code uses panes when it can. If a
+  teammate's iTerm2 pane stops at a bare shell prompt, see
+  [iTerm2 pane teammates that never start](#iterm2-pane-teammates-that-never-start).
 - **Node.js 22.22.2 or a later 22.x, 24.15 or a later 24.x, or 26 or newer**, on `PATH`. The CLI tools run as `node --experimental-transform-types`, and their dependencies support only those versions.
 - **npm.** The plugin installs its CLI dependencies with it on first use.
 - **git** and the **GitHub CLI (`gh`)**, signed in. The pull request steps use `gh`.
@@ -211,6 +216,29 @@ the workflow knows them: `WORKFLOW_MOMENT`, `WORKFLOW_TICKET`, `WORKFLOW_BRANCH`
 To see every step that will run, where it comes from and what is switched off, ask Claude to run
 `workflow-hooks list` (the plugin's commands are on the PATH inside a Claude session).
 [`examples/workflow-hooks.json`](examples/workflow-hooks.json) is a starting point.
+
+## iTerm2 pane teammates that never start
+
+A teammate's iTerm2 pane can open and stop at a bare shell prompt, showing a
+`cd … && env … claude …` line that is cut off partway. `mailbox teammates` reports that teammate's
+`pid` as `null`. Claude Code starts a pane teammate by having `it2` type its launch line into the new
+pane. Since Claude Code 2.1.332 that line is over 1024 bytes. When it arrives before the pane's
+shell is ready, macOS keeps only the first 1024 bytes and drops the Return, so the line never runs.
+
+The plugin ships an `it2` shim that works around it. It saves a long launch line to a private temp
+file, which deletes itself when it runs, and has `it2` type a short `sh '<file>'` instead. Every
+other `it2` call goes to the real `it2` unchanged.
+
+To install it, put the shim's directory first on your `PATH`, in the profile of the shell you start
+`claude` from (`~/.zshrc` or `~/.bash_profile`):
+
+```bash
+export PATH="$HOME/.claude/plugins/marketplaces/denormans-workflow/tools/it2-shim:$PATH"
+```
+
+That path is the same for every plugin version. Open a new terminal, check that `command -v it2`
+prints the shim's path, and start `claude` there. A session started before the change still uses the
+real `it2`. To remove the shim, delete that line and open a new terminal.
 
 ## Long-running sessions
 

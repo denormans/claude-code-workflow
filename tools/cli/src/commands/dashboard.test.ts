@@ -19,6 +19,7 @@ import { runWait } from '../dashboard/background-wait.ts'
 import { stderrBeyondNodeWarnings } from '../testing/subprocess-stderr.ts'
 import { escapeRegExp } from '../check-refs/escape-regexp.ts'
 import { readInProcessTeam } from '../dashboard/in-process-team.ts'
+import { sessionGlobalScope, storePath } from '../workflow-store/store.ts'
 
 // ---------------------------------------------------------------------------
 // No commands/*.ts test convention exists in this codebase (commands/ is thin Stricli glue over
@@ -2735,6 +2736,138 @@ test('CLI FLOW-483: teammates-sync saves the snapshot owned by the claude proces
     [['mate', 'running']]
   )
 })
+
+test('CLI FLOW-487: teammates-sync leaves out a teammate the team config records as a pane', () => {
+  const teamDir = join(homeDir, '.claude', 'teams', `session-${rawId.slice(0, 8)}`)
+  mkdirSync(teamDir, { recursive: true })
+  writeFileSync(
+    join(teamDir, 'config.json'),
+    JSON.stringify({
+      name: `session-${rawId.slice(0, 8)}`,
+      leadSessionId: rawId,
+      members: [
+        { name: 'team-lead', agentId: 'team-lead@session-x', backendType: 'in-process' },
+        { name: 'pane', agentId: 'pane@session-x', backendType: 'tmux' },
+        { name: 'mate', agentId: 'mate@session-x', backendType: 'in-process' },
+      ],
+    })
+  )
+
+  const result = syncPaneAndMate()
+
+  assert.deepEqual([result.status, result.stdout, result.stderr], [0, '', ''])
+  assert.deepEqual(
+    readInProcessTeam(rawId)?.members.map((m) => m.name),
+    ['mate']
+  )
+})
+
+const COULD_NOT_JUDGE =
+  'dashboard session teammates-sync: nothing saved (team config could not be judged)\n'
+
+test('CLI FLOW-487: teammates-sync saves nothing while the team config cannot be judged', () => {
+  const teamDir = join(homeDir, '.claude', 'teams', `session-${rawId.slice(0, 8)}`)
+  mkdirSync(teamDir, { recursive: true })
+  writeFileSync(join(teamDir, 'config.json'), '{ not json')
+
+  const result = syncPaneAndMate()
+
+  assert.deepEqual([result.status, result.stdout, result.stderr], [3, '', COULD_NOT_JUDGE])
+  assert.equal(readInProcessTeam(rawId), undefined)
+})
+
+test('CLI FLOW-487: teammates-sync saves nothing while the saved roster is unusable', () => {
+  const teamDir = join(homeDir, '.claude', 'teams', `session-${rawId.slice(0, 8)}`)
+  mkdirSync(teamDir, { recursive: true })
+  writeFileSync(
+    join(teamDir, 'config.json'),
+    JSON.stringify({
+      name: `session-${rawId.slice(0, 8)}`,
+      leadSessionId: rawId,
+      members: [{ name: 'pane', agentId: 'pane@session-x', backendType: 'tmux' }],
+    })
+  )
+  const rosterPath = storePath(sessionGlobalScope(rawId), 'teammate-roster.json')
+  mkdirSync(dirname(rosterPath), { recursive: true })
+  writeFileSync(rosterPath, '{ not json')
+
+  const result = syncPaneAndMate()
+
+  assert.deepEqual([result.status, result.stdout, result.stderr], [3, '', COULD_NOT_JUDGE])
+  assert.equal(readInProcessTeam(rawId), undefined)
+})
+
+test('CLI FLOW-487: teammates-sync saves nothing while the saved lead team is gone and another config is torn', () => {
+  const teamsDir = join(homeDir, '.claude', 'teams')
+  mkdirSync(join(teamsDir, 'session-other'), { recursive: true })
+  writeFileSync(join(teamsDir, 'session-other', 'config.json'), '{ not json')
+
+  const result = syncPaneAndMate(savedRoster('__PID__', 'session-gone'))
+
+  assert.deepEqual([result.status, result.stdout, result.stderr], [3, '', COULD_NOT_JUDGE])
+  assert.equal(readInProcessTeam(rawId), undefined)
+})
+
+test('CLI FLOW-487: teammates-sync saves nothing while an earlier process config is present', () => {
+  const teamDir = join(homeDir, '.claude', 'teams', 'session-old')
+  mkdirSync(teamDir, { recursive: true })
+  writeFileSync(
+    join(teamDir, 'config.json'),
+    JSON.stringify({
+      name: 'session-old',
+      leadSessionId: 'another-session',
+      members: [{ name: 'pane', agentId: 'pane@session-old', backendType: 'tmux' }],
+    })
+  )
+
+  const result = syncPaneAndMate(savedRoster('1', 'session-old'))
+
+  assert.deepEqual([result.status, result.stdout, result.stderr], [3, '', COULD_NOT_JUDGE])
+  assert.equal(readInProcessTeam(rawId), undefined)
+})
+
+// A saved roster whose lead is the process with `pid`, `__PID__` standing for the `claude` process
+// the sync runs under, which only that process can name.
+const savedRoster = (pid: string, directory: string): string =>
+  `{"name":"${directory}","members":[],"lead":{"pid":${pid},"createdAt":9999999999999,"directory":"${directory}"}}`
+
+// Runs `teammates-sync` under a process named `claude`, with a pane teammate and an in-process one.
+// `roster`, when given, is saved as the session's roster by that process just before the sync.
+const syncPaneAndMate = (roster?: string): ReturnType<typeof spawnSync> => {
+  const member = (name: string) => ({
+    agentId: `a${name}-0123456789abcdef`,
+    teammateId: `${name}@session-x`,
+    name,
+    role: 'workflow:implementer',
+    status: 'running',
+  })
+  const payloadFile = join(tmpDir, 'sync-payload.json')
+  writeFileSync(payloadFile, JSON.stringify({ seq: 1, members: [member('pane'), member('mate')] }))
+
+  const rosterFile = storePath(sessionGlobalScope(rawId), 'teammate-roster.json')
+  mkdirSync(dirname(rosterFile), { recursive: true })
+  const inner =
+    '[ -z "$roster" ] || printf "%s" "${roster//__PID__/$$}" > "$roster_file"; ' +
+    '"$0" "$@" teammates-sync < "$payload"'
+
+  return spawnSync(
+    'bash',
+    ['-c', 'exec -a claude bash -c "$inner" "$0" "$@"', process.execPath, ...SYNC_ARGS],
+    {
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        inner,
+        roster: roster ?? '',
+        roster_file: rosterFile,
+        payload: payloadFile,
+        NODE_NO_WARNINGS: '1',
+        AI_WORKFLOW_APP_BIN: NONEXISTENT_BIN,
+      },
+    }
+  )
+}
 
 test('CLI FLOW-483: teammates-sync exits 3 naming unchanged when the same seq is sent again', () => {
   const payloadFile = join(tmpDir, 'sync-payload.json')

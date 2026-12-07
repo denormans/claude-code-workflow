@@ -112,23 +112,17 @@ const recordTurnEnd = (
     return
   }
 
-  const messageArgs = message === undefined ? [] : flagValueArgs('--message', message)
-  const record = (): void => {
-    for (const id of leaves) {
-      invokeDashboardBin(
-        bin,
-        ['session', 'turn', '--id', id, '--outcome', outcome, ...messageArgs],
-        { quiet: true }
-      )
-    }
-  }
-
   if (outcome === 'failed' && (teammate === undefined || teammate === null)) {
-    leadTurnFailed(rawId, message, record)
+    leadTurnFailed(rawId, message)
     return
   }
 
-  record()
+  const messageArgs = message === undefined ? [] : flagValueArgs('--message', message)
+  for (const id of leaves) {
+    invokeDashboardBin(bin, ['session', 'turn', '--id', id, '--outcome', outcome, ...messageArgs], {
+      quiet: true,
+    })
+  }
 }
 
 const recordTurnStart = (

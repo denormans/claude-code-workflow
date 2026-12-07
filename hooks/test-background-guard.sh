@@ -36,10 +36,21 @@ refusal_text() {
 TEAMMATE_BASH_REFUSAL=$(refusal_text "$BASH_HEADER" "$(form_for "$TEAMMATE")")
 TEAMMATE_NEWLINE_REFUSAL=$(printf '%s\n\n%s\n%s' "$BASH_HEADER" "$(form_for "$TEAMMATE")" \
   "Put the command on one line: a newline would run what follows it outside the recorder.")
+foreground_refusal() {
+  printf 'REFUSED: you share your team lead'"'"'s session. A foreground call that outlasts its timeout, as a lock wait can, is moved to the background, and only a test-lock run recorded with your own --agent id is then reported to you.\n\nRun it as: test-lock --agent "%s" -- <test command>\nA command that only mentions test-lock and has `--` later on is refused too: split it, or put --agent "%s" -- right after test-lock.\n' "$1" "$1"
+}
+TEAMMATE_FOREGROUND_REFUSAL=$(foreground_refusal "$TEAMMATE")
+UNKNOWN_FOREGROUND_REFUSAL=$(foreground_refusal "$UNKNOWN")
+MALFORMED_FOREGROUND_REFUSAL="REFUSED: you share your team lead's session, and nothing can report a test-lock run to you: your agent id is malformed. Report this to your team lead."
+own_prefix_refusal() {
+  foreground_refusal "$1"
+  printf 'If the later `test-lock` word with a `--` after it sits in the command a `test-lock --agent "%s" --` prefix of yours records (a path such as hooks/test-lock.test.ts followed by a flag does), run the call in the background with the same prefix.\n' "$1"
+}
+TEAMMATE_OWN_PREFIX_REFUSAL=$(own_prefix_refusal "$TEAMMATE")
 TEAMMATE_MONITOR_REFUSAL=$(refusal_text "$MONITOR_HEADER" "$(form_for "$TEAMMATE")")
 UNKNOWN_BASH_REFUSAL=$(refusal_text "$BASH_HEADER" "$(form_for "$UNKNOWN")")
 MALFORMED_REFUSAL=$(refusal_text "$BASH_HEADER" \
-  "Your agent id is malformed, so no background command can report back to you. Run it in the foreground, or report this to your team lead.")
+  "Your agent id is malformed, so no background command can report back to you. Report this to your team lead.")
 
 # Arguments: $1 description, $2 refused|allowed, $3 tool (Bash|Monitor), $4 run_in_background
 # (true|false), $5 command, $6 agent_id (empty = main agent), $7 the whole stderr a refusal must
@@ -275,6 +286,202 @@ expect "teammate: a quoted path ending in test-locker is not the form" refused B
 expect "teammate: with --beat" allowed Bash true \
   "test-lock --agent $TEAMMATE --beat s1 -- pnpm test" "$TEAMMATE"
 expect "teammate: a foreground pnpm test" allowed Bash false 'pnpm test' "$TEAMMATE"
+
+# --- A foreground test-lock without --agent ---
+expect "teammate: a foreground test-lock without --agent" refused Bash false \
+  'test-lock -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with its own id" allowed Bash false \
+  "test-lock --agent $TEAMMATE -- pnpm test" "$TEAMMATE"
+expect "teammate: a foreground test-lock by path without --agent" refused Bash false \
+  '/x/bin/test-lock -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a second test-lock without --agent after one with it" refused Bash false \
+  "test-lock --agent $TEAMMATE -- x; test-lock -- y" "$TEAMMATE" "$TEAMMATE_OWN_PREFIX_REFUSAL"
+expect "teammate: --agentx is not --agent" refused Bash false \
+  'test-lock --agentx -- y' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock naming another agent" refused Bash false \
+  "test-lock --agent $OTHER -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock naming an id that extends its own" refused Bash false \
+  "test-lock --agent ${TEAMMATE}x -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with an empty id" refused Bash false \
+  'test-lock --agent  -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "malformed agent id: a foreground test-lock with an empty id" refused Bash false \
+  'test-lock --agent  -- pnpm test' "../x" "$MALFORMED_FOREGROUND_REFUSAL"
+expect "teammate: a foreground own-prefix call whose command holds a later test-lock word and --" refused Bash false \
+  "test-lock --agent $TEAMMATE -- node --test hooks/test-lock.test.ts --test-reporter=dot" "$TEAMMATE" \
+  "$TEAMMATE_OWN_PREFIX_REFUSAL"
+expect "teammate: the same call in the background is the way out" allowed Bash true \
+  "test-lock --agent $TEAMMATE -- node --test hooks/test-lock.test.ts --test-reporter=dot" "$TEAMMATE"
+expect "teammate: a foreground test-lock after && without --agent" refused Bash false \
+  'cd /x && test-lock -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground quoted-path test-lock with its own id" allowed Bash false \
+  "\"/tmp/work tree/bin/test-lock\" --agent $TEAMMATE -- pnpm test" "$TEAMMATE"
+expect "teammate: a foreground quoted-path test-lock without --agent" refused Bash false \
+  "'/tmp/work tree/bin/test-lock' -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: git add of bin/test-lock passes" allowed Bash false \
+  'git add bin/test-lock' "$TEAMMATE"
+expect "teammate: grep for test-lock passes" allowed Bash false \
+  'grep test-lock hooks/x.sh' "$TEAMMATE"
+expect "teammate: test-lock inside a quoted argument passes" allowed Bash false \
+  'review-ledger finding add --summary "test-lock runs foreground"' "$TEAMMATE"
+expect "teammate: a mention of the call's own syntax is refused even when nothing runs it" refused Bash false \
+  'echo "run test-lock -- pnpm test"' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+# The recorder written after each prefix a shell accepts before a command word.
+for prefix in '' 'time ' 'CI=1 ' 'env ' 'command ' 'exec ' 'nice ' 'nohup ' 'timeout 600 ' 'xargs ' \
+  '! ' '{ ' 'if ' 'then ' 'while ' 'until ' 'do ' '(' '`' '$HOME/bin/' "bash -c '" 'cd /x && '; do
+  expect "teammate: a foreground test-lock after '$prefix' without --agent" refused Bash false \
+    "${prefix}test-lock -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+  expect "teammate: a foreground test-lock after '$prefix' naming another agent" refused Bash false \
+    "${prefix}test-lock --agent $OTHER -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+  expect "teammate: a foreground test-lock after '$prefix' with its own id" allowed Bash false \
+    "${prefix}test-lock --agent $TEAMMATE -- pnpm test" "$TEAMMATE"
+done
+for before in ';' '&' '|' '!' '=' '{' '}' ')' '"' '\' $'\n' $'\r'; do
+  label=$(printf '%s' "$before" | od -An -c | tr -d ' ')
+  expect "teammate: a foreground test-lock right after $label without --agent" refused Bash false \
+    "x${before}test-lock -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+  expect "teammate: a foreground test-lock right after $label naming another agent" refused Bash false \
+    "x${before}test-lock --agent $OTHER -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+  expect "teammate: a foreground test-lock right after $label with its own id" allowed Bash false \
+    "x${before}test-lock --agent $TEAMMATE -- pnpm test" "$TEAMMATE"
+done
+# Spellings of the call itself: a later line, a continuation, a quoted or escaped `--`.
+expect "teammate: a foreground test-lock on a later line with its own id after one without" refused Bash false \
+  $'test-lock --agent '"$TEAMMATE"$' -- x\ntest-lock -- y' "$TEAMMATE" "$TEAMMATE_OWN_PREFIX_REFUSAL"
+expect "teammate: two foreground test-lock calls on two lines with their own id" allowed Bash false \
+  $'test-lock --agent '"$TEAMMATE"$' -- x\ntest-lock --agent '"$TEAMMATE"' -- y' "$TEAMMATE"
+expect "teammate: a foreground test-lock after && and a newline" refused Bash false \
+  $'cd d &&\ntest-lock -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with a continuation before --" refused Bash false \
+  $'test-lock \\\n-- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with a newline before --" refused Bash false \
+  $'test-lock\n-- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with a double-quoted --" refused Bash false \
+  'test-lock "--" x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with a single-quoted --" refused Bash false \
+  "test-lock '--' x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with a backslash before --" refused Bash false \
+  'test-lock \-- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with a quoted --beat" refused Bash false \
+  'test-lock "--beat" s -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground quoted-id test-lock whose --agent is quoted is not the form" refused Bash false \
+  "test-lock '--agent' $TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock after a command substitution without --agent" refused Bash false \
+  '$(:)test-lock -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock after a variable without --agent" refused Bash false \
+  '${E}test-lock -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock after a backslash without --agent" refused Bash false \
+  '\test-lock -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+for redirect in '2>&1' '>log' '<f' '&>log' '2>/dev/null' '>>"a b"' '>&-' "2>'x y'" \
+  '>a\ b' '>a"b c"' ">'x'y" '>x\;y' "2>~/'a b'" ">\$'a b'" '>$(mktemp)' '>&log' '>& 2' '<<<x' \
+  '&>>log' '{fd}>log' '>"a\"b"' ">\$'a\\'b'" '>$((1 + 2))' '>${V/ /_}' '<<- E'; do
+  expect "teammate: a foreground test-lock with $redirect before -- without --agent" refused Bash false \
+    "test-lock $redirect -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+  expect "teammate: a foreground test-lock with $redirect before --agent naming another agent" refused Bash false \
+    "test-lock $redirect --agent $OTHER -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+  expect "teammate: a foreground test-lock with $redirect before --agent and its own id is an over-match" refused Bash false \
+    "test-lock $redirect --agent $TEAMMATE -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+  expect "teammate: a foreground test-lock with its own id and $redirect after the recorded command" allowed Bash false \
+    "test-lock --agent $TEAMMATE -- pnpm test $redirect" "$TEAMMATE"
+done
+expect "teammate: a foreground test-lock with a redirection attached to the word" refused Bash false \
+  'test-lock<f -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with an output redirection attached to the word" refused Bash false \
+  'test-lock>log -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with two redirections before its own id is an over-match" refused Bash false \
+  "test-lock 2>&1 <in --agent $TEAMMATE -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a redirection with a continuation inside its target, refused bare" refused Bash false \
+  $'test-lock >a\\\nb -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a redirection with a continuation inside its target, naming another agent" refused Bash false \
+  $'test-lock >a\\\nb --agent '"$OTHER"' -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a redirection with a continuation inside its target, with its own id is an over-match" refused Bash false \
+  $'test-lock >a\\\nb --agent '"$TEAMMATE"' -- pnpm test' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+# An own call passes whatever its recorded command holds.
+for recorded in 'node --test src/foo.test.ts' 'pnpm test -- --run' 'pnpm vitest run --reporter=dot' \
+  "bash -c 'cd /x && node --test a.test.ts'"; do
+  expect "teammate: an own-id call recording: $recorded" allowed Bash false \
+    "test-lock --agent $TEAMMATE -- $recorded" "$TEAMMATE"
+done
+expect "teammate: an own-id call with a continuation after a space before --" allowed Bash false \
+  "test-lock --agent $TEAMMATE "$'\\\n'"-- node --test x" "$TEAMMATE"
+expect "teammate: an own-id call with a space after the continuation before --" allowed Bash false \
+  "test-lock --agent $TEAMMATE"$'\\\n'" -- node --test x" "$TEAMMATE"
+expect "teammate: an own-id call with a continuation between the word and --agent and spaces" allowed Bash false \
+  "test-lock "$'\\\n'"--agent $TEAMMATE -- node --test x" "$TEAMMATE"
+# A continuation alone joins the words beside it, so the call is not the own-call prefix.
+for glued in "test-lock --agent $TEAMMATE"$'\\\n'"-- -- x" \
+  "test-lock --agent \"$TEAMMATE\""$'\\\n'"-- -- x" \
+  "test-lock --agent '$TEAMMATE'"$'\\\n'"-- -- x" \
+  "test-lock --agent $TEAMMATE"$'\\\n\\\n'"-- -- x" \
+  "test-lock"$'\\\n'"--agent $TEAMMATE -- node --test x"; do
+  expect "teammate: a continuation-only separator is refused: ${glued//$'\n'/<nl>}" refused Bash false \
+    "$glued" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+done
+expect "teammate: an own-id call with --beat after --agent is an over-match" refused Bash false \
+  "test-lock --agent $TEAMMATE --beat s -- node --test x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+# A --beat value cannot end a command, a quote or a substitution and so hide a real call.
+for hiding in "test-lock --agent $TEAMMATE --beat x;test-lock -- y" \
+  "test-lock --agent $TEAMMATE --beat x|test-lock -- y" \
+  "test-lock --agent $TEAMMATE --beat x&test-lock -- y" \
+  "test-lock --agent $TEAMMATE --beat (x);test-lock -- y" \
+  "echo \"test-lock --agent $TEAMMATE --beat \";test-lock -- y" \
+  "test-lock >\"x test-lock --agent $TEAMMATE --beat a\" -- y" \
+  "cat <<<\"test-lock --agent $TEAMMATE --beat \";test-lock -- y" \
+  "test-lock --agent $TEAMMATE --beat \$(test-lock\${IFS}--\${IFS}y)" \
+  "test-lock --agent $TEAMMATE --beat \`test-lock -- y\`"; do
+  expect "teammate: a --beat value hiding a call is refused: $hiding" refused Bash false \
+    "$hiding" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+done
+expect "teammate: two own-id calls recording options" allowed Bash false \
+  "test-lock --agent $TEAMMATE -- node --test a"$'\n'"test-lock --agent $TEAMMATE -- node --test b" "$TEAMMATE"
+expect "teammate: an own-id call followed by an unrecorded one" refused Bash false \
+  "test-lock --agent $TEAMMATE -- node --test a && test-lock -- y" "$TEAMMATE" "$TEAMMATE_OWN_PREFIX_REFUSAL"
+expect "teammate: an own-id call followed by one naming another agent" refused Bash false \
+  "test-lock --agent $TEAMMATE -- x && test-lock --agent $OTHER -- node --test y" "$TEAMMATE" "$TEAMMATE_OWN_PREFIX_REFUSAL"
+expect "teammate: an own call written inside a redirection target does not cover the real call" refused Bash false \
+  "test-lock >\"x test-lock --agent $TEAMMATE -- \" -- y" "$TEAMMATE" "$TEAMMATE_OWN_PREFIX_REFUSAL"
+expect "teammate: an own call written inside a quoted word does not cover the real call" refused Bash false \
+  "test-lock '--agent $TEAMMATE --' -- y" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a function forwarding to test-lock, defined in the command, is refused" refused Bash false \
+  'f(){ test-lock "$@";}; f -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: own-id text inside a quoted target does not stand for --agent" refused Bash false \
+  "test-lock >\"a --agent $TEAMMATE b\" -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: own-id text inside a single-quoted target does not stand for --agent" refused Bash false \
+  "test-lock >'--agent $TEAMMATE' -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with its own id double-quoted" allowed Bash false \
+  "test-lock --agent \"$TEAMMATE\" -- pnpm test" "$TEAMMATE"
+expect "teammate: a foreground test-lock with its own id single-quoted" allowed Bash false \
+  "test-lock --agent '$TEAMMATE' -- pnpm test" "$TEAMMATE"
+expect "teammate: --agent with its own id glued to a word is not the flag" refused Bash false \
+  "test-lock x--agent $TEAMMATE -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: its own --agent before the word does not cover a later call" refused Bash false \
+  "echo --agent $TEAMMATE; test-lock -- pnpm test" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+# Over-matches: the word with a `--` anywhere after it, though nothing here is a call.
+for mention in 'grep -rn test-lock --include=*.sh .' 'rg test-lock --hidden' \
+  'grep test-lock f && pnpm test -- x' 'ls test-lock >out--1.txt' \
+  'git commit -m "mention test-lock -- x"' 'git add bin/test-lock && git commit --amend'; do
+  expect "teammate: a mention is refused: $mention" refused Bash false \
+    "$mention" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+done
+expect "teammate: --agent with its own id split across lines is refused" refused Bash false \
+  "test-lock --agent"$'\n'"$TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: --beat before --agent is refused" refused Bash false \
+  "test-lock --beat s --agent $TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a word ending in test-lock after a dot passes" allowed Bash false \
+  'foo.test-lock -- x' "$TEAMMATE"
+expect "teammate: a word ending in test-lock after a dash passes" allowed Bash false \
+  'my-test-lock -- x' "$TEAMMATE"
+expect "teammate: a path to test-lock with nothing after it passes" allowed Bash false \
+  'ls bin/test-lock' "$TEAMMATE"
+expect "teammate: a word that only contains test-lock passes" allowed Bash false \
+  'ls my-test-lock-notes' "$TEAMMATE"
+expect "unknown agent: a foreground test-lock without --agent" refused Bash false \
+  'test-lock -- pnpm test' "$UNKNOWN" "$UNKNOWN_FOREGROUND_REFUSAL"
+expect "unknown agent: a foreground test-lock with its own id" allowed Bash false \
+  "test-lock --agent $UNKNOWN -- pnpm test" "$UNKNOWN"
+expect "malformed agent id: a foreground test-lock is refused even with --agent" refused Bash false \
+  'test-lock --agent ../x -- pnpm test' "../x" "$MALFORMED_FOREGROUND_REFUSAL"
+expect "main agent: a foreground test-lock without --agent" allowed Bash false 'test-lock -- pnpm test' ""
+expect "sub-agent: a foreground test-lock without --agent" allowed Bash false 'test-lock -- pnpm test' "$SUBAGENT"
 # An accepted gap: the guard checks the form it told the teammate to use, not the whole command, so
 # work chained after the test-lock call passes and runs outside test-lock.
 expect "teammate: work chained after the test-lock call passes (accepted gap)" allowed Bash true \

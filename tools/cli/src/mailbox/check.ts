@@ -40,8 +40,9 @@ import {
 // command that consumes it, and a comment's also names the one that replies to it on the board.
 // The PRs this session watches are polled within the check's time budget, least recently polled
 // first (FLOW-402); a change is printed once, by that PR's own saved baseline.
-// Deaths are printed once each, by their own ledgers, and an in-process teammate's failure or
-// unplanned departure once, from its queue.
+// Deaths are printed once each, by their own ledgers, and an in-process teammate's failure,
+// departure with no shutdown request recorded by the wake mod (`stopped`) or with one recorded
+// (`shutdown`) once, from its queue.
 // A released item's continuation lines are indented two spaces, so an answer's own text can never
 // open a line with a `[source]` tag and be mistaken for a separate entry.
 // Exit codes: 0 is a complete read; 3 is a partial one — there is no board binary, a board read
@@ -267,9 +268,10 @@ const teammatesNeverStarted = (rawId: string, claudeProcess?: ClaudeProcess | nu
   recordTeammatesNeverStartedReported(stalled.all, rawId)
 }
 
-// An in-process teammate that failed or left without a shutdown request (FLOW-483) can leave the
-// lead waiting as a dead pane teammate does. The wake mod's team sync queues the reports
-// (dashboard/teammates-sync.ts). Printed before removed, as above.
+// An in-process teammate that failed, left with no shutdown request recorded by the wake mod or
+// left with one recorded (FLOW-483)
+// can leave the lead waiting as a dead pane teammate does. The wake mod's team sync queues the
+// reports (dashboard/teammates-sync.ts). Printed before removed, as above.
 const inProcessReports = (rawId: string): void => {
   takeInProcessReports(rawId, (reports) => {
     console.log(reports.map(formatInProcessReport).join('\n'))

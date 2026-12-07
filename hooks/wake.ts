@@ -45,6 +45,7 @@ const TURN_START_TIMEOUT_MS = 250_000
 // write are plain file I/O. 20 + 55 + 55 + 20 = 150s.
 const TEAMMATES_SYNC_TIMEOUT_MS = 150_000
 const AGENT_RUNS_TIMEOUT_MS = 15_000
+const SETTINGS_RECORD_TIMEOUT_MS = 15_000
 const IN_PROCESS_KIND = 'in_process_teammate'
 // `mailbox check` exits 0 on a complete read and 3 on a partial one: there is no board binary, a board
 // read failed or its output was unparseable, or the registry was unreadable, so the answers listed
@@ -69,6 +70,9 @@ export const register: Register = (on) => {
   let hasActivitySinceBeat = false
   let lastBeatAt = Number.NEGATIVE_INFINITY
   let isInteractive = false
+  // The `${sessionId}\0${value}` last recorded for `mailbox teammate-mode`, so the tick records only
+  // a change.
+  let recordedSettings: string | undefined
   // The in-process team as last reported, so a tick sends only a change, and the teammates the lead
   // asked to shut down, by agent id. The seq follows the clock, so it still increases after a reload resets it.
   const team: TeamState = {
@@ -348,6 +352,13 @@ export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     isInteractive = e.isInteractive
+
+    try {
+      recordedSettings = await recordTeammateSettings($, await $.session.id(), recordedSettings)
+    } catch {
+      // An interactive session records it again on the next tick.
+    }
+
     // A `-p` run or the SDK has nobody at the prompt to wake.
     if (!e.isInteractive) {
       return started
@@ -363,6 +374,9 @@ export const register: Register = (on) => {
         // Read every tick, not once: after a `/clear` or a resume the process goes on under another
         // session id.
         sessionId = await $.session.id()
+        recordedSettings = await recordTeammateSettings($, sessionId, recordedSettings).catch(
+          () => recordedSettings
+        )
         // Before the team sync, which a slow board can hold for minutes: telling a teammate its
         // result needs nothing from it.
         await tellAgentRuns($, sessionId)
@@ -784,6 +798,26 @@ const tellAgentRuns = async ($: EngineInterface, sessionId: string): Promise<voi
       runsInFlight.delete(run.runId)
     }
   }
+}
+
+// Records the merged `teammateMode` setting for `mailbox teammate-mode`, which can't read settings
+// itself. Returns the key it recorded, or `previous` when nothing changed or the record failed.
+const recordTeammateSettings = async (
+  $: EngineInterface,
+  sessionId: string,
+  previous: string | undefined
+): Promise<string | undefined> => {
+  const value = (await $.settings.read({ key: 'teammateMode' })) ?? null
+  const key = `${sessionId}\u0000${JSON.stringify(value)}`
+  if (key === previous) {
+    return previous
+  }
+
+  const run = await $.process.run(
+    [`${$.plugin.root}/bin/mailbox`, 'teammate-mode', '--record', '--session', sessionId],
+    { stdin: JSON.stringify({ teammateMode: value }), timeoutMs: SETTINGS_RECORD_TIMEOUT_MS }
+  )
+  return run.exitCode === 0 ? key : previous
 }
 
 const markAgentRunTold = async ($: EngineInterface, sessionId: string, runId: string) => {

@@ -50,20 +50,28 @@ interface StopTasks {
 }
 
 // The lead's `finished` outcome for the turn that ended at `at`, with the message it carries.
-// `recorded` is false while a busy teammate keeps it off the lead's leaves. `boardAt` is an instant
-// taken just after the board last had the outcome recorded or cleared, and bounds the next clear.
+// `recorded` is the state the last save aimed the lead's leaves at: true for the outcome recorded
+// on them, false for it kept off while a busy teammate works. `unsettled` is true when an outcome
+// write was attempted and the board did not confirm it on every leaf, so a leaf may hold either
+// state, and stays true across a replacement saved with no write while a teammate is busy.
+// `boardAt` is an instant taken when the record is built, after any outcome write it follows, and
+// bounds the next clear.
 interface FinishedOutcome {
   at: string
   message?: string
   recorded: boolean
+  unsettled?: boolean
   boardAt: string
 }
 
 // The lead's `failed` outcome for the turn that ended at `at`, with the message it carries. Its own
-// file, so no rewrite of the finished record can replace it.
+// file, so no rewrite of the finished record can replace it. `unsettled` is true until the board
+// confirms the outcome on every leaf: an unconfirmed write may or may not have landed, so the
+// next re-record writes it again.
 interface FailedMarker {
   at: string
   message?: string
+  unsettled?: boolean
 }
 
 /**
@@ -127,40 +135,42 @@ export const leadStopped = (leadId: string, tasks: BackgroundTask[]): void =>
 /**
  * The lead's turn finished with `message` (runTurnEnd): the outcome is kept so a teammate's turn
  * change can withhold or restore it, and recorded on the lead's own leaves unless a live teammate
- * is busy; the new turn has finished, so an earlier `failed` marker is removed. One locked step,
- * like leadStopped. A lock that cannot be claimed records nothing.
+ * is busy. A write the board did not confirm on every leaf is saved as unsettled, for the next
+ * re-record that writes an outcome; so is a busy lead's record that replaces an unsettled one,
+ * since no write has settled the board. The new turn has finished, so an earlier `failed` marker
+ * is removed. One locked step, like leadStopped. A lock that cannot be claimed records nothing.
  */
 export const leadTurnFinished = (leadId: string, message: string | undefined): void =>
   withLeadLock(leadId, () => {
     const at = new Date().toISOString()
     const isBusy = hasBusyTeammate(leadId, liveTurns(readTurns(leadId)))
     rmSync(storePath(sessionGlobalScope(leadId), FAILED_FILE), { force: true })
-    if (!isBusy) {
-      recordOwnFinished(leadId, message)
-    }
+    const wasUnsettled = readFinished(leadId)?.unsettled === true
+    const isDelivered = isBusy ? !wasUnsettled : recordOwnFinished(leadId, message)
 
-    writeFinished(leadId, { at, message, recorded: !isBusy, boardAt: new Date().toISOString() })
+    writeFinished(leadId, finishedAfterWrite(at, message, !isBusy, isDelivered))
   })
 
 /**
- * The lead's turn failed with `message` (runTurnEnd): a marker is written first, and then `record`
- * writes the failed outcome on the board. Every outcome write of a teammate re-record reads the
- * marker afterwards (rerecordLead), so the failed outcome is the last write whatever the order.
- * Under the lead lock when it can be claimed, and without it when it cannot: a failed outcome is
- * never dropped.
+ * The lead's turn failed with `message` (runTurnEnd): a marker saved as unsettled is written
+ * first, and then the failed outcome is recorded on the lead's own leaves (recordFailed). Every
+ * outcome write of a teammate re-record reads the marker afterwards (rerecordLead), so the failed
+ * outcome is the last write whatever the order. Under the lead lock when it can be claimed, and
+ * without it when it cannot: a failed outcome is never dropped. Without the lock the marker is
+ * not saved again after the write, so it stays unsettled and the next re-record writes the failed
+ * outcome once more, unless a locked recordFailed read the marker before this branch's
+ * writeFailed and saves its own after it (recordFailed).
  */
-export const leadTurnFailed = (
-  leadId: string,
-  message: string | undefined,
-  record: () => void
-): void => {
-  const markAndRecord = (): void => {
-    writeFailed(leadId, { at: new Date().toISOString(), message })
-    record()
-  }
+export const leadTurnFailed = (leadId: string, message: string | undefined): void => {
+  const isLocked = tryLeadLock(leadId, () => {
+    const failed: FailedMarker = { at: new Date().toISOString(), message, unsettled: true }
+    writeFailed(leadId, failed)
+    recordFailed(leadId, failed)
+  })
 
-  if (!tryLeadLock(leadId, markAndRecord)) {
-    markAndRecord()
+  if (!isLocked) {
+    writeFailed(leadId, { at: new Date().toISOString(), message, unsettled: true })
+    recordOwnFailed(leadId, message)
   }
 }
 
@@ -282,14 +292,18 @@ export const busyTeammateLabels = (leadId: string): string[] =>
     ...busyInProcessLabels(leadId),
   ].sort()
 
-// Re-records the lead's own leaves from what this module saved: stop tasks and a `finished` record,
-// each present only if some turn saved it and nothing removed it since, so either can be absent
-// (a turn that saved none, a lock claim that was skipped, a turn start that removed them) and then
-// is left alone. Either can also belong to an earlier turn than the lead's current one, while that
-// turn start's forget is queued on the lock or was skipped, and the leaves are then re-recorded
-// from it. While a teammate is busy the leaves carry no wait, and a `finished` outcome is cleared
-// and marked withheld; when none is busy the stop tasks are recorded and a withheld outcome is
-// recorded again. A `failed` marker (leadTurnFailed) means no outcome is touched.
+// Re-records the lead's own leaves from what this module saved: stop tasks, a `finished` record and
+// a `failed` marker, each present only if some turn saved it and nothing removed it since, so any
+// can be absent (a turn that saved none, a lock claim that was skipped, a turn start that removed
+// them) and then is left alone. Any can also belong to an earlier turn than the lead's current
+// one, while that turn start's forget is queued on the lock or was skipped, and the leaves are then
+// re-recorded from it. While a teammate is busy the leaves carry no wait, and a `finished` outcome
+// is cleared and marked withheld; when none is busy the stop tasks are recorded and a withheld
+// outcome is recorded again. A `failed` marker (leadTurnFailed) means no other outcome is touched,
+// and a marker saved as unsettled is recorded again before anything else, busy or not.
+// An outcome write the board did not confirm on every leaf may still have landed on some, so the
+// record is saved as unsettled. The next re-record that finds no `failed` marker then writes the
+// `finished` outcome as the busy state calls for, in either direction.
 //
 // The clear carries `--recorded-before` the record's `boardAt` (ai-review-tool
 // `packages/services/src/sessions/turn-outcome.ts`, `clearTurnOutcome`'s `recordedBefore`), so the
@@ -299,6 +313,11 @@ export const busyTeammateLabels = (leadId: string): string[] =>
 // re-read came first, this write came before the marker, which came before the failed record.
 // Either way `failed` is the last write.
 const rerecordLead = (leadId: string, turns: Record<string, TeammateTurn>): void => {
+  const marker = readFailed(leadId)
+  if (marker?.unsettled === true) {
+    recordFailed(leadId, marker)
+  }
+
   const stop = readStopTasks(leadId)
   const finished = readFinished(leadId)
   if (stop === undefined && finished === undefined) {
@@ -310,20 +329,22 @@ const rerecordLead = (leadId: string, turns: Record<string, TeammateTurn>): void
     recordLeadWait(leadId, isBusy ? [] : stop.tasks)
   }
 
-  if (finished === undefined || finished.recorded !== isBusy || readFailed(leadId) !== undefined) {
+  if (finished === undefined || readFailed(leadId) !== undefined) {
     return
   }
 
-  if (isBusy) {
-    clearOwnOutcome(leadId, finished.boardAt)
-  } else {
-    recordOwnFinished(leadId, finished.message)
+  if (finished.unsettled !== true && finished.recorded !== isBusy) {
+    return
   }
 
-  writeFinished(leadId, { ...finished, recorded: !isBusy, boardAt: new Date().toISOString() })
+  const isDelivered = isBusy
+    ? clearOwnOutcome(leadId, finished.boardAt)
+    : recordOwnFinished(leadId, finished.message)
+  writeFinished(leadId, finishedAfterWrite(finished.at, finished.message, !isBusy, isDelivered))
+
   const failed = readFailed(leadId)
   if (failed !== undefined) {
-    recordOwnFailed(leadId, failed.message)
+    recordFailed(leadId, failed)
   }
 }
 
@@ -345,20 +366,44 @@ const clearOwnLeaves = (leadId: string, recordedBefore?: string): void =>
     recordedBefore === undefined ? ['--clear'] : ['--clear', '--recorded-before', recordedBefore]
   )
 
-const waitOnOwnLeaves = (leadId: string, flags: string[]): void =>
+const waitOnOwnLeaves = (leadId: string, flags: string[]): void => {
   onOwnLeaves(leadId, (leaf) => ['session', 'wait', '--id', leaf, ...flags])
+}
 
-const recordOwnFinished = (leadId: string, message: string | undefined): void =>
+const recordOwnFinished = (leadId: string, message: string | undefined): boolean =>
   recordOwnOutcome(leadId, 'finished', message)
 
-const recordOwnFailed = (leadId: string, message: string | undefined): void =>
+const recordOwnFailed = (leadId: string, message: string | undefined): boolean =>
   recordOwnOutcome(leadId, 'failed', message)
+
+// Records the lead's `failed` outcome and saves `failed` as the marker again, settled only when
+// every leaf confirmed the write. The save is skipped when the marker on disk no longer has
+// `failed`'s `at` when it is read after the write: a turn start removed it, or a later failure
+// replaced it. Runs under the lead lock only, so a turn start's removal cannot land between that
+// read and the save. A failure written without the lock (leadTurnFailed's fallback) that lands
+// between the read and the save is overwritten: this marker is saved again, settled when delivered,
+// and the newer marker's message and `unsettled` are lost. That window opens only when the lead's
+// turn end could not claim the lock within its wait, and its write lands between two local file
+// operations. The board then keeps the outcome `failed`, possibly with the older message, and the
+// newer write is not retried if it went unconfirmed.
+const recordFailed = (leadId: string, failed: FailedMarker): void => {
+  const isDelivered = recordOwnFailed(leadId, failed.message)
+  if (readFailed(leadId)?.at !== failed.at) {
+    return
+  }
+
+  writeFailed(leadId, {
+    at: failed.at,
+    message: failed.message,
+    ...(isDelivered ? {} : { unsettled: true }),
+  })
+}
 
 const recordOwnOutcome = (
   leadId: string,
   outcome: 'finished' | 'failed',
   message: string | undefined
-): void =>
+): boolean =>
   onOwnLeaves(leadId, (leaf) => [
     'session',
     'turn',
@@ -369,7 +414,7 @@ const recordOwnOutcome = (
     ...(message === undefined ? [] : flagValueArgs('--message', message)),
   ])
 
-const clearOwnOutcome = (leadId: string, recordedBefore: string): void =>
+const clearOwnOutcome = (leadId: string, recordedBefore: string): boolean =>
   onOwnLeaves(leadId, (leaf) => [
     'session',
     'turn',
@@ -380,15 +425,25 @@ const clearOwnOutcome = (leadId: string, recordedBefore: string): void =>
     recordedBefore,
   ])
 
-const onOwnLeaves = (leadId: string, args: (leaf: string) => string[]): void => {
+// Whether every one of the lead's own leaves confirmed the write: false when there is no dashboard
+// binary, when the lead has no leaf yet, or when any leaf's call failed or timed out. A call that
+// failed may still have reached the board, so false means unknown, not untaken. A failed leaf does
+// not stop the rest from being tried.
+const onOwnLeaves = (leadId: string, args: (leaf: string) => string[]): boolean => {
   const bin = resolveDashboardBin()
   if (bin === null) {
-    return
+    return false
   }
 
-  for (const leaf of registryLeaves(loadRegistry(leadId))) {
-    invokeDashboardBin(bin, args(leaf.internalId), { quiet: true })
+  const leaves = registryLeaves(loadRegistry(leadId))
+  let isDelivered = leaves.length > 0
+  for (const leaf of leaves) {
+    if (invokeDashboardBin(bin, args(leaf.internalId), { quiet: true }) === null) {
+      isDelivered = false
+    }
   }
+
+  return isDelivered
 }
 
 const busyTurns = (turns: Record<string, TeammateTurn>): TeammateTurn[] =>
@@ -447,6 +502,21 @@ const readFinished = (leadId: string): FinishedOutcome | undefined => {
 
 const writeFinished = (leadId: string, finished: FinishedOutcome): void =>
   atomicWrite(storePath(sessionGlobalScope(leadId), FINISHED_FILE), `${JSON.stringify(finished)}\n`)
+
+// The finished record saved after an outcome write aimed at `recorded`, unsettled unless the board
+// confirmed that write on every leaf.
+const finishedAfterWrite = (
+  at: string,
+  message: string | undefined,
+  recorded: boolean,
+  isDelivered: boolean
+): FinishedOutcome => ({
+  at,
+  message,
+  recorded,
+  ...(isDelivered ? {} : { unsettled: true }),
+  boardAt: new Date().toISOString(),
+})
 
 const readFailed = (leadId: string): FailedMarker | undefined => {
   const read = readClassified(storePath(sessionGlobalScope(leadId), FAILED_FILE))
@@ -521,11 +591,13 @@ const isFinished = (value: unknown): value is FinishedOutcome =>
   typeof value.at === 'string' &&
   typeof value.recorded === 'boolean' &&
   typeof value.boardAt === 'string' &&
+  (value.unsettled === undefined || typeof value.unsettled === 'boolean') &&
   (value.message === undefined || typeof value.message === 'string')
 
 const isFailed = (value: unknown): value is FailedMarker =>
   isObject(value) &&
   typeof value.at === 'string' &&
+  (value.unsettled === undefined || typeof value.unsettled === 'boolean') &&
   (value.message === undefined || typeof value.message === 'string')
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

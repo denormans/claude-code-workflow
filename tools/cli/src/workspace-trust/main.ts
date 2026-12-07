@@ -188,7 +188,7 @@ const trustEntrySet = (io: ConfigIO, path: string, repoRoot: string): boolean =>
 // Claude Code resolves its global config the same way — join(CLAUDE_CONFIG_DIR || homedir(),
 // '.claude.json') — so honouring the env var keeps the key we write and the key it reads on one
 // file. It doubles as the tests' seam onto a temp config.
-const globalConfigPath = (): string =>
+export const globalConfigPath = (): string =>
   join(process.env.CLAUDE_CONFIG_DIR ?? homedir(), '.claude.json')
 
 // Malformed JSON or a non-object config throws rather than defaulting to `{}` — unlike this

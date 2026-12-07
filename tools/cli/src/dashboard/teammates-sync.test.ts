@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  busyInProcessLabels,
   deliveredReportIds,
   readInProcessTeam,
   takeInProcessReports,
@@ -12,6 +13,7 @@ import {
   type InProcessMember,
   type InProcessReport,
   type InProcessStatus,
+  type PaneRef,
 } from './in-process-team.ts'
 import { runTeammatesSync, syncInProcessTeam } from './teammates-sync.ts'
 import { busyTeammateLabels, leadStopped, leadTurnFinished } from './teammate-turns.ts'
@@ -125,11 +127,15 @@ test('a member that leaves unplanned is reported stopped, once', () => {
   assert.deepEqual(takeReports(), [])
 })
 
-test('a member with a shutdown request leaves without a report', () => {
+test('a member with a shutdown request that leaves is reported shutdown, once', () => {
   sync(1, [{ ...member('mate', 'idle'), shutdownRequested: true }])
   sync(2, [member('mate', 'idle')])
   sync(3, [])
 
+  const reports = takeReports()
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0]?.kind, 'shutdown')
+  assert.equal(reports[0]?.name, 'mate')
   assert.deepEqual(takeReports(), [])
   assert.deepEqual(readInProcessTeam(leadId)?.members, [])
   assert.equal(readInProcessTeam(leadId)?.seq, 3)
@@ -171,13 +177,131 @@ test('an undelivered report survives a sync from a new owner, and a delivered on
   assert.deepEqual(takeReports(), [])
 })
 
-test('a member whose agent id is in shutdownRequested leaves without a report, and a new one of the same name does not inherit it', () => {
+test('a pane member the sync is told about is never saved or reported, and an in-process one is', () => {
+  const pane = { ...member('pane', 'idle'), teammateId: 'pane@session-x' }
+  const mate = { ...member('mate', 'idle'), teammateId: 'mate@session-x' }
+  const panes = [{ name: 'pane', agentId: 'pane@session-x' }]
+  const run = (seq: number, members: InProcessMember[]): string =>
+    syncInProcessTeam(
+      leadId,
+      OWNER,
+      { seq, members, shutdownRequested: [pane.agentId, mate.agentId], shutdownWithdrawn: [] },
+      undefined,
+      panes
+    )
+
+  run(1, [pane, mate])
+
+  assert.deepEqual(
+    readInProcessTeam(leadId)?.members.map((m) => m.name),
+    ['mate']
+  )
+
+  run(2, [])
+
+  const reports = takeReports()
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0]?.name, 'mate')
+  assert.equal(reports[0]?.kind, 'shutdown')
+})
+
+test('a pane the saved snapshot still lists is dropped, not reported as having left', () => {
+  const pane = { ...member('pane', 'idle'), teammateId: 'pane@session-x' }
+  const mate = { ...member('mate', 'idle'), teammateId: 'mate@session-x' }
+  writeInProcessTeam(leadId, { owner: OWNER, seq: 1, members: [pane, mate], reports: [] })
+
+  const result = syncInProcessTeam(
+    leadId,
+    OWNER,
+    { seq: 2, members: [mate], shutdownRequested: [], shutdownWithdrawn: [] },
+    undefined,
+    [{ name: 'pane', agentId: 'pane@session-x' }]
+  )
+
+  assert.equal(result, 'saved')
+  assert.deepEqual(
+    readInProcessTeam(leadId)?.members.map((m) => m.name),
+    ['mate']
+  )
+  assert.deepEqual(takeReports(), [])
+})
+
+test('a teammate that ran as a pane stays out of the view after the config forgets it', () => {
+  const pane = { ...member('pane', 'running'), teammateId: 'pane@session-x' }
+  const mate = { ...member('mate', 'idle'), teammateId: 'mate@session-x' }
+  const run = (seq: number, members: InProcessMember[], panes: PaneRef[]): string =>
+    syncInProcessTeam(
+      leadId,
+      OWNER,
+      { seq, members, shutdownRequested: [pane.agentId], shutdownWithdrawn: [] },
+      undefined,
+      panes
+    )
+
+  run(1, [pane, mate], [{ name: 'pane', agentId: 'pane@session-x' }])
+  run(2, [pane, mate], [])
+
+  assert.deepEqual(
+    readInProcessTeam(leadId)?.members.map((m) => m.name),
+    ['mate']
+  )
+  assert.deepEqual(busyInProcessLabels(leadId), [])
+
+  run(3, [], [])
+
+  assert.deepEqual(
+    takeReports().map((report) => report.name),
+    ['mate']
+  )
+})
+
+test('a later teammate that reuses a departed pane’s name is listed, busy and reported', () => {
+  const pane = { ...member('impl', 'running'), teammateId: 'impl@session-x' }
+  const reused = {
+    ...member('impl', 'running'),
+    agentId: 'aimpl-second-0123456789abcdef',
+    teammateId: 'impl@session-x',
+  }
+  const run = (seq: number, members: InProcessMember[], panes: PaneRef[]): string =>
+    syncInProcessTeam(
+      leadId,
+      OWNER,
+      { seq, members, shutdownRequested: [], shutdownWithdrawn: [] },
+      undefined,
+      panes
+    )
+
+  run(1, [pane], [{ name: 'impl', agentId: 'impl@session-x' }])
+  run(2, [pane], [])
+
+  assert.deepEqual(readInProcessTeam(leadId)?.members, [])
+
+  run(3, [reused], [])
+
+  assert.deepEqual(
+    readInProcessTeam(leadId)?.members.map((m) => m.agentId),
+    [reused.agentId]
+  )
+  assert.deepEqual(busyInProcessLabels(leadId), ['impl'])
+
+  run(4, [], [])
+
+  assert.deepEqual(
+    takeReports().map((report) => [report.name, report.agentId]),
+    [['impl', reused.agentId]]
+  )
+})
+
+test('a member whose agent id is in shutdownRequested is reported shutdown when it leaves, and a new one of the same name does not inherit it', () => {
   const first = member('proof-a', 'idle')
   const second = { ...first, agentId: 'aproof-a-second-0123456789abcdef' }
   sync(1, [first])
   sync(2, [], OWNER, [first.agentId])
 
-  assert.deepEqual(takeReports(), [])
+  const planned = takeReports()
+  assert.equal(planned.length, 1)
+  assert.equal(planned[0]?.kind, 'shutdown')
+  assert.equal(planned[0]?.agentId, first.agentId)
   assert.deepEqual(readInProcessTeam(leadId)?.members, [])
 
   sync(3, [second])

@@ -53,7 +53,7 @@ No exceptions: on a wake carrying `[dashboard] item <id> ...`, or after reading 
 The board must say you are waiting before you go quiet. When the wait needs the user — a
 decision, a credential, an approval — post the blocking item before you park; a blocker you
 discovered and scoped is yours to work, not a handoff. A wait something already armed will end —
-a watched PR, a background task, a pane-backed teammate whose turn is under way — posts nothing: the
+a watched PR, a background task, a teammate whose turn is under way — posts nothing: the
 Stop hook records the first two as your wait, and while a teammate's turn runs your card shows as
 working. An item for any of them would only land in the user's inbox asking nothing. A watched PR
 is such a wait only while it owes the user no item, and the hook records it as one only while the
