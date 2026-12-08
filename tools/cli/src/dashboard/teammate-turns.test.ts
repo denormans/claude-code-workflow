@@ -254,6 +254,21 @@ test('a turn start that removes the stop tasks clears the lead’s wait outright
   ])
 })
 
+test('a teammate whose turn ends with background work stays busy until a turn of its own ends without any', () => {
+  leadStopped(leadId, [SHELL])
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity(), [SHELL])
+
+  assert.deepEqual(busyTeammateLabels(leadId), ['impl'])
+  assert.equal(readCalls().at(-1), 'session wait --id lead-leaf --clear')
+
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), LATER_THAN_ANY_END)
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
+
+  assert.deepEqual(busyTeammateLabels(leadId), [])
+  assert.equal(readCalls().at(-1), SHELL_WAIT)
+})
+
 test('busyTeammateLabels returns [] for an unparseable list', () => {
   teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
   assert.deepEqual(busyTeammateLabels(leadId), ['impl'])

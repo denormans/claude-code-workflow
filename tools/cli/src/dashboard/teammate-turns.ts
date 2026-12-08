@@ -18,6 +18,9 @@ import { loadRegistry, registryLeaves } from './registry.ts'
 // as a pane teammate's open turn does. The engine reports an idle teammate as running, so the lead
 // learns which teammates are busy from the teammates' own turn starts and ends instead of from its
 // Stop payload.
+// A pane teammate whose turn ends while its own Stop payload still lists background work stays busy
+// until a later turn of its own ends with none, or its process exits (FLOW-480): that work is the
+// teammate's, so it wakes the teammate, and the lead is not at rest while it runs.
 // While a lead at rest has a busy teammate, its own leaves carry no wait and no `finished` outcome.
 // The board then derives `working` for the card: with neither, `deriveStatus` (ai-review-tool
 // `packages/core/src/board/status.ts`) falls through to the last-activity test, and a teammate's
@@ -42,6 +45,9 @@ interface TeammateTurn {
   pid: number
   startedAt: string
   endedAt?: string
+  // The background work the teammate's own Stop payload listed when this turn ended; absent when
+  // it listed none.
+  tasks?: BackgroundTask[]
 }
 
 interface StopTasks {
@@ -98,13 +104,16 @@ export const teammateTurnStarted = (
   })
 
 /**
- * A teammate's turn ended: it leaves the lead's busy list, and a lead at rest is re-recorded. The
- * end instant stays on the entry so a start that arrives later for the same turn is recognised.
+ * A teammate's turn ended. With no `tasks` it leaves the lead's busy list; with background work its
+ * own Stop payload still lists (`tasks`), it stays busy until a later turn of its own ends with
+ * none, or its process exits. Either way a lead at rest is re-recorded. The end instant stays on
+ * the entry so a start that arrives later for the same turn is recognised.
  */
 export const teammateTurnEnded = (
   leadId: string,
   teammateId: string,
-  identity: TeammateIdentity
+  identity: TeammateIdentity,
+  tasks: BackgroundTask[] = []
 ): void =>
   withLeadLock(leadId, () => {
     const turns = liveTurns(readTurns(leadId))
@@ -114,7 +123,13 @@ export const teammateTurnEnded = (
       pid: identity.pid,
       startedAt: endedAt,
     }
-    turns[teammateId] = { ...entry, endedAt }
+    turns[teammateId] = {
+      label: entry.label,
+      pid: entry.pid,
+      startedAt: entry.startedAt,
+      endedAt,
+      ...(tasks.length > 0 ? { tasks } : {}),
+    }
     writeTurns(leadId, turns)
     rerecordLead(leadId, turns)
   })
@@ -279,8 +294,9 @@ export const startedTeammatePids = (leadId: string): Set<number> | null => {
 }
 
 /**
- * The labels of this lead's teammates whose turn is under way: started, not yet ended, and with a
- * process still running. Read without the lock, for a reader that only decides whether the lead
+ * The labels of this lead's busy teammates: those whose turn is under way (started, not yet ended)
+ * and those whose last turn ended with their own background work still listed, each with a process
+ * still running. Read without the lock, for a reader that only decides whether the lead
  * has a wait (the Stop gate); every writer replaces the file whole, so a read sees one version or
  * the other. An absent, unreadable or malformed list reads as none: the caller treats a busy
  * teammate as a reason to stop quietly, so an unknown list must not grant one. In-process members
@@ -446,8 +462,11 @@ const onOwnLeaves = (leadId: string, args: (leaf: string) => string[]): boolean 
   return isDelivered
 }
 
+// A turn under way, or one that ended while the teammate's own background work was still running.
 const busyTurns = (turns: Record<string, TeammateTurn>): TeammateTurn[] =>
-  Object.values(turns).filter((turn) => turn.endedAt === undefined)
+  Object.values(turns).filter(
+    (turn) => turn.endedAt === undefined || (turn.tasks !== undefined && turn.tasks.length > 0)
+  )
 
 const hasBusyTeammate = (leadId: string, turns: Record<string, TeammateTurn>): boolean =>
   busyTurns(turns).length > 0 || busyInProcessLabels(leadId).length > 0
@@ -580,7 +599,8 @@ const isTurns = (value: unknown): value is Record<string, TeammateTurn> =>
       typeof turn.label === 'string' &&
       typeof turn.pid === 'number' &&
       typeof turn.startedAt === 'string' &&
-      (turn.endedAt === undefined || typeof turn.endedAt === 'string')
+      (turn.endedAt === undefined || typeof turn.endedAt === 'string') &&
+      (turn.tasks === undefined || Array.isArray(turn.tasks))
   )
 
 const isStopTasks = (value: unknown): value is StopTasks =>

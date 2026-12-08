@@ -150,10 +150,11 @@ export const runStopGate = (session?: string, payload?: string): void => {
     return
   }
 
-  // A pane-backed teammate whose turn is under way is a wait the harness answers: the teammate's
-  // reply, or its idle notice when the turn ends, starts the lead's next turn. Its own turn start
-  // and end record it (dashboard/teammate-turns.ts), so the session has a wake, and a reason saying
-  // nothing can wake it would be false.
+  // A pane-backed teammate whose turn is under way, or whose last turn ended with its own
+  // background work still listed, is a wait the harness answers: the teammate's reply, or its idle
+  // notice when its work ends, starts the lead's next turn. Its own turn start and end record it
+  // (dashboard/teammate-turns.ts), so the session has a wake, and a reason saying nothing can wake
+  // it would be false.
   if (isWaitAllowed && rawId !== undefined && busyTeammateLabels(rawId).length > 0) {
     clearGateState(gateKey)
     console.log('allow')
