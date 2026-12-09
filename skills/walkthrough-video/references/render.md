@@ -90,23 +90,29 @@ walkthrough render --script "<name>.json" --out "<name>.mp4"
   problems means fix the script and re-run.
 - Exit 2 means a tool it needs isn't usable:
   - `ffmpeg -version` doesn't run cleanly, whether `ffmpeg` is missing or broken;
-  - `ELEVEN_LABS_API_KEY` is unset, `WALKTHROUGH_MAC_VOICE` is set, and `say` or `ffprobe` doesn't
+  - `WALKTHROUGH_CLONE_VOICE` is set, `ELEVEN_LABS_API_KEY` is unset, and `uv --version` or `ffprobe` doesn't
+    run cleanly, whether it is missing or broken;
+  - `ELEVEN_LABS_API_KEY` and `WALKTHROUGH_CLONE_VOICE` are unset, `WALKTHROUGH_MAC_VOICE` is set, and `say` or `ffprobe` doesn't
     run cleanly, whether it is missing or broken (`say` is macOS-only);
-  - `WALKTHROUGH_KOKORO_VOICE` is set, the other two voices are unset, and `uv --version` doesn't
+  - `WALKTHROUGH_KOKORO_VOICE` is set, the other three voices are unset, and `uv --version` doesn't
     run cleanly, whether `uv` is missing or broken;
   - `hyperframes browser ensure`, run through `npx`, doesn't exit 0. For example: `npx` is missing,
     the HyperFrames package can't be fetched, or no Chrome can be found or downloaded.
 - An ElevenLabs error exits 1 with its status. Stop and report ElevenLabs as broken, the same as
   `check-tools`' `onFailure`. Scenes already voiced stay cached.
-- With `ELEVEN_LABS_API_KEY` unset, a `WALKTHROUGH_MAC_VOICE` naming a voice that isn't installed
+- With `ELEVEN_LABS_API_KEY` unset, a `WALKTHROUGH_CLONE_VOICE` that isn't a 10 to 40 s WAV file or whose
+  `<name>.txt` transcript beside it exists but can't be read, or a `WALKTHROUGH_CLONE_MODEL` that isn't a Qwen3-TTS Base model, exits 1 before anything renders, and a
+  model that can't be downloaded exits 1 when the scenes are voiced. Stop and report it, the same as
+  `check-tools`' `onFailure` for `clone-voice`.
+- With `ELEVEN_LABS_API_KEY` and `WALKTHROUGH_CLONE_VOICE` unset, a `WALKTHROUGH_MAC_VOICE` naming a voice that isn't installed
   exits 1 before anything renders.
   Stop and report it, the same as `check-tools`' `onFailure` for `mac-voice`.
-- With the other two voices unset, a `WALKTHROUGH_KOKORO_VOICE` that isn't an English Kokoro
+- With the other three voices unset, a `WALKTHROUGH_KOKORO_VOICE` that isn't an English Kokoro
   speaker name exits 1 before anything renders, and one Kokoro doesn't have, or can't download,
   exits 1 when the scenes are voiced. Stop and report it, the same as `check-tools`' `onFailure`
   for `kokoro-voice`.
 - stdout is a JSON summary. `narrated: false` means the video was rendered silent, with subtitles.
-  `voice` says which voice narrated it: `elevenlabs`, `mac`, `kokoro`, or `null`.
+  `voice` says which voice narrated it: `elevenlabs`, `clone`, `mac`, `kokoro`, or `null`.
 
 ### Watch it before delivering
 

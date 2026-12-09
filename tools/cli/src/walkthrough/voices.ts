@@ -1,16 +1,22 @@
+import { cloneVoiceEntry } from './clone-voice.ts'
 import { kokoroEntry } from './kokoro.ts'
 import { macVoiceEntry } from './mac-voice.ts'
 import type { Voice, VoiceContext, VoiceEntry } from './narration.ts'
 import { elevenLabsEntry } from './tts.ts'
 
-// The walkthrough's voices, in priority order (FLOW-437): the first one whose variable is set
+// The walkthrough's voices, in priority order (FLOW-437, FLOW-497): the first one whose variable is set
 // narrates the walkthrough. check-tools reports one spec per voice from this list as well.
 //
 // To add a voice, write a module that exports a VoiceEntry: the variable that turns it on, its
 // check-tools text, and a fromEnv that builds its Voice. The Voice checks what it needs in
 // problem(), and its narrate() caches under a key of its own in the cache directory it is given.
 // Then add the entry here, where its priority falls.
-export const VOICES: readonly VoiceEntry[] = [elevenLabsEntry, macVoiceEntry, kokoroEntry]
+export const VOICES: readonly VoiceEntry[] = [
+  elevenLabsEntry,
+  cloneVoiceEntry,
+  macVoiceEntry,
+  kokoroEntry,
+]
 
 export interface VoiceChoice {
   entry: VoiceEntry

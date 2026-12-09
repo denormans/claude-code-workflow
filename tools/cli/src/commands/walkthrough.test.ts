@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { getRequestedExitCode, setRequestedExitCode } from '../runtime-exit-code.ts'
-import { writeKokoroStubs } from '../testing/kokoro-stubs.ts'
+import { writeUvStubs } from '../testing/uv-stubs.ts'
 import { stderrBeyondNodeWarnings } from '../testing/subprocess-stderr.ts'
 import { SCENE_TAIL } from '../walkthrough/compose.ts'
 import { runWalkthroughRender } from '../walkthrough/main.ts'
@@ -370,7 +370,7 @@ test('walkthrough render: with no ElevenLabs key it renders silent, subtitled an
         stderr.mock.calls.map((call) => call.arguments),
         [
           [
-            'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_MAC_VOICE or WALKTHROUGH_KOKORO_VOICE is set, so the walkthrough is rendered without a voice, with the narration as subtitles.',
+            'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_CLONE_VOICE, WALKTHROUGH_MAC_VOICE or WALKTHROUGH_KOKORO_VOICE is set, so the walkthrough is rendered without a voice, with the narration as subtitles.',
           ],
         ]
       )
@@ -422,6 +422,9 @@ test('CLI: walkthrough render with no ElevenLabs key exits 0 and prints the sile
     for (const key of [undefined, '']) {
       const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` }
       delete env.ELEVEN_LABS_API_KEY
+      delete env.WALKTHROUGH_CLONE_VOICE
+      delete env.WALKTHROUGH_MAC_VOICE
+      delete env.WALKTHROUGH_KOKORO_VOICE
       if (key !== undefined) {
         env.ELEVEN_LABS_API_KEY = key
       }
@@ -429,7 +432,7 @@ test('CLI: walkthrough render with no ElevenLabs key exits 0 and prints the sile
       assert.equal(result.status, 0)
       assert.equal(
         stderrBeyondNodeWarnings(result.stderr),
-        'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_MAC_VOICE or WALKTHROUGH_KOKORO_VOICE is set, so the walkthrough is rendered without a voice, with the narration as subtitles.'
+        'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_CLONE_VOICE, WALKTHROUGH_MAC_VOICE or WALKTHROUGH_KOKORO_VOICE is set, so the walkthrough is rendered without a voice, with the narration as subtitles.'
       )
       assert.equal(
         result.stdout,
@@ -643,7 +646,7 @@ test('walkthrough render: WALKTHROUGH_KOKORO_VOICE voices the walkthrough with K
   setRequestedExitCode(0)
   const dir = mkdtempSync(join(tmpdir(), 'walkthrough-cli-test-'))
   writeRenderStubs(dir)
-  writeKokoroStubs(dir)
+  writeUvStubs(dir)
   writeFileSync(join(dir, 'uv-cached'), '')
   const path = process.env.PATH
   process.env.PATH = `${dir}:${path ?? ''}`
@@ -710,7 +713,7 @@ test('walkthrough render: a macOS voice wins over WALKTHROUGH_KOKORO_VOICE', asy
   const dir = mkdtempSync(join(tmpdir(), 'walkthrough-cli-test-'))
   writeRenderStubs(dir)
   macVoiceStubs(dir)
-  writeKokoroStubs(dir)
+  writeUvStubs(dir)
   const path = process.env.PATH
   process.env.PATH = `${dir}:${path ?? ''}`
   const script = join(dir, 's.json')
@@ -753,7 +756,7 @@ test('walkthrough render: a macOS voice wins over WALKTHROUGH_KOKORO_VOICE', asy
 test('walkthrough render: a speaker Kokoro lacks exits 1', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'walkthrough-cli-test-'))
   writeRenderStubs(dir)
-  writeKokoroStubs(dir)
+  writeUvStubs(dir)
   writeFileSync(join(dir, 'uv-cached'), '')
   const path = process.env.PATH
   process.env.PATH = `${dir}:${path ?? ''}`
@@ -790,7 +793,7 @@ test('walkthrough render: a speaker Kokoro lacks exits 1', async () => {
 test('walkthrough render: a non-English Kokoro speaker exits 1 before anything renders', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'walkthrough-cli-test-'))
   writeRenderStubs(dir)
-  writeKokoroStubs(dir)
+  writeUvStubs(dir)
   writeFileSync(join(dir, 'npx'), `#!/bin/sh\necho call >> "${dir}/npx-calls"\nexit 0\n`)
   const path = process.env.PATH
   process.env.PATH = `${dir}:${path ?? ''}`

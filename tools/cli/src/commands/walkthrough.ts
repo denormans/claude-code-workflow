@@ -10,7 +10,8 @@ const renderCommand = buildCommand({
       "each scene's narration (reusing <script-basename>.cache/ beside the script for narration " +
       "that has not changed; with a macOS voice, changing a scene's cues re-voices it too), and " +
       'renders the scenes with HyperFrames to the given MP4. ElevenLabs voices it when ' +
-      'ELEVEN_LABS_API_KEY is set; otherwise the macOS voice WALKTHROUGH_MAC_VOICE ' +
+      'ELEVEN_LABS_API_KEY is set; otherwise a voice cloned locally from the WAV recording ' +
+      'WALKTHROUGH_CLONE_VOICE names does, run through uv; otherwise the macOS voice WALKTHROUGH_MAC_VOICE ' +
       "names does, as listed by say -v '?'; otherwise the Kokoro speaker " +
       'WALKTHROUGH_KOKORO_VOICE names does, run locally through uv. With none of them, the ' +
       'video is rendered without a voice: ' +
@@ -18,7 +19,8 @@ const renderCommand = buildCommand({
       'subtitles. Prints a JSON summary to stdout, whose narrated and voice fields say which. ' +
       'Exits 2 when ffmpeg is missing, HyperFrames cannot find or download Chrome, or the chosen ' +
       'voice needs say, ffprobe or uv and it cannot run; 1 when the script is invalid, the macOS ' +
-      'voice is not installed, the Kokoro speaker is not an English Kokoro speaker, Kokoro does ' +
+      "voice is not installed, the cloned voice's recording or model is not usable or its model cannot be downloaded, " +
+      'the Kokoro speaker is not an English Kokoro speaker, Kokoro does ' +
       'not have it or it cannot be downloaded, or voicing or the render fails. ' +
       'ELEVEN_LABS_VOICE_ID picks the ' +
       'ElevenLabs voice; the built-in voice is used when it is unset, and changing it re-voices ' +
@@ -57,7 +59,7 @@ const narrateCommand = buildCommand({
       'audio file, its duration in seconds and the time of each cue. With no voice configured ' +
       'nothing is voiced: narrated is false, audioFile is null and the duration is the time ' +
       'reading the narration takes. Exits 2 when the voice needs a tool that cannot run, and 1 ' +
-      'when the chosen macOS voice is not installed or the Kokoro speaker is not usable, the ' +
+      "when the chosen macOS voice is not installed, the Kokoro speaker or the cloned voice's recording or model is not usable, the " +
       'script is invalid or unreadable, the out dir cannot be used, the cache dir cannot be ' +
       'used while a scene still needs voicing, voicing ' +
       'fails, a cue is not ' +

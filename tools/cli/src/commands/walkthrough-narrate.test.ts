@@ -21,7 +21,7 @@ import { getRequestedExitCode, setRequestedExitCode } from '../runtime-exit-code
 import { stderrBeyondNodeWarnings } from '../testing/subprocess-stderr.ts'
 import { ownerProblem, runWalkthroughNarrate } from '../walkthrough/narrate.ts'
 import { VOICES } from '../walkthrough/voices.ts'
-import { writeKokoroStubs } from '../testing/kokoro-stubs.ts'
+import { writeUvStubs } from '../testing/uv-stubs.ts'
 
 const mainTsPath = fileURLToPath(new URL('../main.ts', import.meta.url))
 
@@ -165,7 +165,7 @@ test('walkthrough narrate: with no voice configured it reports reading time and 
       f.stderr.mock.calls.map((call) => call.arguments),
       [
         [
-          'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_MAC_VOICE or ' +
+          'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_CLONE_VOICE, WALKTHROUGH_MAC_VOICE or ' +
             'WALKTHROUGH_KOKORO_VOICE is set, so no scene is voiced and every audioFile is null.',
         ],
       ]
@@ -368,7 +368,7 @@ const voiceCases: VoiceCase[] = [
 
 // Stand-ins for every tool a voice runs. `say` copies its narration to its output file and logs
 // each call to <dir>/say-calls, `ffprobe` reports one second per byte, `ffmpeg` writes an empty
-// output file, and `uv` is the Kokoro stand-in that logs to <dir>/uv-calls.
+// output file, and `uv` is the Kokoro and cloned-voice stand-in that logs to <dir>/uv-calls.
 const writeVoiceStubs = (dir: string): void => {
   writeFileSync(
     join(dir, 'say'),
@@ -387,7 +387,7 @@ while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
     join(dir, 'ffmpeg'),
     '#!/bin/sh\n[ "$1" = -version ] && exit 0\nfor last; do :; done\n: > "$last"\n'
   )
-  writeKokoroStubs(dir)
+  writeUvStubs(dir)
   writeFileSync(join(dir, 'uv-cached'), '')
   for (const stub of ['say', 'ffprobe', 'ffmpeg']) {
     chmodSync(join(dir, stub), 0o755)
@@ -699,6 +699,7 @@ test('a scene destination that is not a regular file exits 1 without being opene
       }
       delete env.ELEVEN_LABS_API_KEY
       delete env.WALKTHROUGH_KOKORO_VOICE
+      delete env.WALKTHROUGH_CLONE_VOICE
 
       const result = spawnSync(
         process.execPath,
@@ -886,6 +887,7 @@ cat > "$out"
     }
     delete env.ELEVEN_LABS_API_KEY
     delete env.WALKTHROUGH_KOKORO_VOICE
+    delete env.WALKTHROUGH_CLONE_VOICE
 
     const result = spawnSync(
       process.execPath,

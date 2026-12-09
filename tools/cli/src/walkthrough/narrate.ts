@@ -81,7 +81,8 @@ export const runWalkthroughNarrate = async (
     }
   }
 
-  const ffmpegProblem = voice?.name === 'kokoro' ? probeFfmpeg() : undefined
+  const ffmpegProblem =
+    voice?.name === 'kokoro' || voice?.name === 'clone' ? probeFfmpeg() : undefined
   if (ffmpegProblem !== undefined) {
     console.error(ffmpegProblem)
     setRequestedExitCode(MISSING_TOOL_EXIT)

@@ -39,7 +39,7 @@ export interface VoiceProblem {
 
 export class VoiceError extends Error {}
 
-export type VoiceName = 'elevenlabs' | 'mac' | 'kokoro'
+export type VoiceName = 'elevenlabs' | 'mac' | 'kokoro' | 'clone'
 
 export interface Voice {
   name: VoiceName

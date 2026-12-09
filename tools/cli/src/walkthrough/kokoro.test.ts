@@ -12,7 +12,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { writeKokoroStubs } from '../testing/kokoro-stubs.ts'
+import { writeUvStubs } from '../testing/uv-stubs.ts'
 import {
   KOKORO_VERSION,
   SPEED,
@@ -75,7 +75,7 @@ test('kokoroProblem names what is missing or unusable', () => {
   try {
     const bin = join(dir, 'bin')
     mkdirSync(bin)
-    writeKokoroStubs(bin)
+    writeUvStubs(bin)
     process.env.PATH = `${bin}:${savedPath}`
     assert.equal(kokoroProblem('af_heart'), undefined)
     assert.equal(kokoroProblem('bm_george'), undefined)
@@ -121,7 +121,7 @@ test('narrateWithKokoro voices misses in one run and caches them', () => {
   try {
     const bin = join(dir, 'bin')
     mkdirSync(bin)
-    writeKokoroStubs(bin)
+    writeUvStubs(bin)
     writeFileSync(join(bin, 'ffmpeg'), '#!/bin/sh\nfor last; do :; done\n: > "$last"\n')
     chmodSync(join(bin, 'ffmpeg'), 0o755)
     process.env.PATH = `${bin}:${savedPath}`
@@ -204,7 +204,7 @@ test('narrateWithKokoro reports helper failures as VoiceErrors and caches nothin
   try {
     const bin = join(dir, 'bin')
     mkdirSync(bin)
-    writeKokoroStubs(bin)
+    writeUvStubs(bin)
     writeFileSync(join(bin, 'uv-cached'), '')
     process.env.PATH = `${bin}:${savedPath}`
     const cacheDir = join(dir, 'cache')

@@ -37,7 +37,7 @@ export interface KokoroWord {
   end: number
 }
 
-interface KokoroScene {
+export interface KokoroScene {
   duration: number
   words: KokoroWord[]
 }
@@ -219,7 +219,7 @@ const voiceScenes = (misses: CacheEntry[], options: KokoroOptions): Alignment[] 
 
     return misses.map(({ key, text, audioFile, entryFile }, i) => {
       const { duration, words } = replies[i]
-      toAac(wavs[i], audioFile)
+      toAac(wavs[i], audioFile, 'Kokoro')
       const alignment = alignmentOf(text, wordPoints(text, words), duration)
       writeFileSync(entryFile, JSON.stringify({ audioFile: `${key}${AUDIO_EXTENSION}`, alignment }))
 
@@ -298,7 +298,7 @@ const runHelper = (
   return scenes
 }
 
-const toAac = (wav: string, audioFile: string): void => {
+export const toAac = (wav: string, audioFile: string, label: string): void => {
   const result = spawnSync(
     'ffmpeg',
     ['-y', '-loglevel', 'error', '-i', wav, '-c:a', 'aac', audioFile],
@@ -309,11 +309,11 @@ const toAac = (wav: string, audioFile: string): void => {
   const failure = failureOf('ffmpeg', result)
 
   if (failure !== undefined) {
-    throw new VoiceError(`Kokoro's audio could not be converted to AAC: ${failure}`)
+    throw new VoiceError(`${label}'s audio could not be converted to AAC: ${failure}`)
   }
 }
 
-const scenesOf = (stdout: string): KokoroScene[] | undefined => {
+export const scenesOf = (stdout: string): KokoroScene[] | undefined => {
   let reply: unknown
 
   try {

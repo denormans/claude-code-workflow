@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { cloneVoiceEntry } from './clone-voice.ts'
 import { kokoroEntry } from './kokoro.ts'
 import { macVoiceEntry } from './mac-voice.ts'
 import { DEFAULT_VOICE_ID, MODEL_ID, SPEED, elevenLabsEntry } from './tts.ts'
@@ -32,12 +33,21 @@ test('chooseVoice picks by priority', () => {
   const all = chooseVoice({
     env: {
       ELEVEN_LABS_API_KEY: 'k',
+      WALKTHROUGH_CLONE_VOICE: '/x/ref.wav',
       WALKTHROUGH_MAC_VOICE: 'Tester',
       WALKTHROUGH_KOKORO_VOICE: 'af_heart',
     },
   })
   assert.equal(all?.entry, elevenLabsEntry)
-  assert.deepEqual(all?.ignored, [macVoiceEntry, kokoroEntry])
+  assert.deepEqual(all?.ignored, [cloneVoiceEntry, macVoiceEntry, kokoroEntry])
+
+  const clone = chooseVoice({
+    env: { WALKTHROUGH_CLONE_VOICE: '/x/ref.wav', WALKTHROUGH_MAC_VOICE: 'Tester' },
+  })
+  assert.equal(clone?.entry, cloneVoiceEntry)
+  assert.equal(clone?.voice.name, 'clone')
+  assert.equal(clone?.voice.billsPerCharacter, false)
+  assert.deepEqual(clone?.ignored, [macVoiceEntry])
 
   const kokoro = chooseVoice({ env: { WALKTHROUGH_KOKORO_VOICE: 'af_heart' } })
   assert.equal(kokoro?.entry, kokoroEntry)
@@ -65,7 +75,11 @@ test('messages name the variables of the voices involved', () => {
   )
   assert.equal(
     silentMessage(),
-    'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_MAC_VOICE or WALKTHROUGH_KOKORO_VOICE is set, so the walkthrough is rendered without a voice, with the narration as subtitles.'
+    'walkthrough: none of ELEVEN_LABS_API_KEY, WALKTHROUGH_CLONE_VOICE, WALKTHROUGH_MAC_VOICE or WALKTHROUGH_KOKORO_VOICE is set, so the walkthrough is rendered without a voice, with the narration as subtitles.'
+  )
+  assert.equal(
+    ignoredMessage(cloneVoiceEntry, macVoiceEntry),
+    'walkthrough: WALKTHROUGH_CLONE_VOICE is set, so a cloned voice voices the walkthrough and WALKTHROUGH_MAC_VOICE is ignored.'
   )
 })
 

@@ -20,9 +20,7 @@ Everything below is needed for a run with no optional integration configured:
   `tmux` or `iterm2`, each teammate runs in its own pane, and team dispatch stops if one can't get
   one. `tmux` needs tmux installed on `PATH`, not a session already inside it, and `iterm2` needs
   the session inside iTerm2 with `it2` on `PATH`. With `in-process`, the default, teammates run
-  inside your session and need neither. With `auto`, Claude Code uses panes when it can. If a
-  teammate's iTerm2 pane stops at a bare shell prompt, see
-  [iTerm2 pane teammates that never start](#iterm2-pane-teammates-that-never-start).
+  inside your session and need neither. With `auto`, Claude Code uses panes when it can.
 - **Node.js 22.22.2 or a later 22.x, 24.15 or a later 24.x, or 26 or newer**, on `PATH`. The CLI tools run as `node --experimental-transform-types`, and their dependencies support only those versions.
 - **npm.** The plugin installs its CLI dependencies with it on first use.
 - **git** and the **GitHub CLI (`gh`)**, signed in. The pull request steps use `gh`.
@@ -65,8 +63,9 @@ None of these is required. Each one changes what the workflow does when it is pr
 | Jira (an Atlassian MCP server, plus any `JIRA_*` or `ATLASSIAN_*` variable) | Work is tracked on a ticket, and branches are named after it | No ticket; branches are named from a short description |
 | Notion (a Notion MCP server, plus `NOTION_PAGE_URL`) | Design docs are published to Notion | Design docs stay as local files |
 | ElevenLabs (`ELEVEN_LABS_API_KEY`) | Each walkthrough video, including each architecture doc's, is narrated | The video is silent, with the narration as subtitles |
-| A macOS voice (`WALKTHROUGH_MAC_VOICE`) | The walkthrough video is narrated by that voice, when ElevenLabs isn't configured | With `ELEVEN_LABS_API_KEY` unset, Kokoro narrates it if `WALKTHROUGH_KOKORO_VOICE` is set; otherwise the video is silent, with the narration as subtitles |
-| A Kokoro voice (`WALKTHROUGH_KOKORO_VOICE`) | The walkthrough video is narrated by that local voice, when neither ElevenLabs nor a macOS voice is configured | With the other two unset as well, the video is silent, with the narration as subtitles |
+| Your own voice (`WALKTHROUGH_CLONE_VOICE`) | The walkthrough video is narrated in a voice cloned locally from your recording, when ElevenLabs isn't configured | With `ELEVEN_LABS_API_KEY` unset, a macOS voice narrates it if `WALKTHROUGH_MAC_VOICE` is set, else Kokoro if `WALKTHROUGH_KOKORO_VOICE` is; otherwise the video is silent, with the narration as subtitles |
+| A macOS voice (`WALKTHROUGH_MAC_VOICE`) | The walkthrough video is narrated by that voice, when neither ElevenLabs nor a cloned voice is configured | With those two unset, Kokoro narrates it if `WALKTHROUGH_KOKORO_VOICE` is set; otherwise the video is silent, with the narration as subtitles |
+| A Kokoro voice (`WALKTHROUGH_KOKORO_VOICE`) | The walkthrough video is narrated by that local voice, when none of ElevenLabs, a cloned voice or a macOS voice is configured | With the other three unset as well, the video is silent, with the narration as subtitles |
 | The board (`ai-workflow-app`) | Questions and approvals go to the board | The workflow asks in the terminal |
 | The Agent Session handler (macOS, iTerm2), installed per [its README](tools/agent-session-handler/README.md#install) | A board session's jump-back link focuses that session's iTerm2 pane, or resumes it in a new tab; a launch link starts a new Claude Code session in a new tab | The jump-back link opens nothing |
 | CodeRabbit | Its review is part of the pull request loop | Only the agent review runs |
@@ -98,10 +97,12 @@ These are Claude Code's own settings. The workflow depends on what they do.
 |---|---|
 | `JIRA_*`, `ATLASSIAN_*` | Any variable whose name starts with either prefix and whose value is not blank turns Jira on. What the value says doesn't matter. Unset: no tickets. |
 | `NOTION_PAGE_URL` | The Notion page design docs are published under. Unset: design docs stay as local files. |
-| `ELEVEN_LABS_API_KEY` | ElevenLabs API key used to narrate walkthrough videos, an architecture doc's among them. Unset: a macOS voice narrates it if `WALKTHROUGH_MAC_VOICE` is set, else a Kokoro voice if `WALKTHROUGH_KOKORO_VOICE` is; otherwise the video is silent, with the narration as subtitles. |
+| `ELEVEN_LABS_API_KEY` | ElevenLabs API key used to narrate walkthrough videos, an architecture doc's among them. Unset: a cloned voice narrates it if `WALKTHROUGH_CLONE_VOICE` is set, else a macOS voice if `WALKTHROUGH_MAC_VOICE` is set, else a Kokoro voice if `WALKTHROUGH_KOKORO_VOICE` is; otherwise the video is silent, with the narration as subtitles. |
 | `ELEVEN_LABS_VOICE_ID` | The ElevenLabs voice for that narration. Default: the voice the CLI pins. |
-| `WALKTHROUGH_MAC_VOICE` | A macOS voice, named as `say -v '?'` lists it, that narrates the walkthrough video when `ELEVEN_LABS_API_KEY` is unset. Unset (and `ELEVEN_LABS_API_KEY` unset too): a Kokoro voice narrates it if `WALKTHROUGH_KOKORO_VOICE` is set; otherwise the video is silent, with the narration as subtitles. Premium voices (System Settings → Accessibility → Read & Speak → System voice → Manage Voices…; Spoken Content before macOS 26) sound far better than the built-in ones. |
-| `WALKTHROUGH_KOKORO_VOICE` | A Kokoro speaker, such as `af_heart`, that narrates the walkthrough video locally and for free when neither `ELEVEN_LABS_API_KEY` nor `WALKTHROUGH_MAC_VOICE` is set. Only American (`a…`) and British (`b…`) English speakers can be used; the list is [Kokoro's VOICES.md](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md). Needs [uv](https://docs.astral.sh/uv/) (`brew install uv`). The first narrated run, whether `walkthrough render` or `walkthrough narrate`, downloads the model and its Python packages, about 2 GB and 6 minutes, measured on one cold run in October 2026; later runs reuse them and work offline. |
+| `WALKTHROUGH_CLONE_VOICE` | Path to a 10 to 40 s WAV recording of your own voice (with its transcript in a `.txt` of the same name beside it, optionally) that Qwen3-TTS clones locally to narrate the walkthrough video when `ELEVEN_LABS_API_KEY` is unset. Clone only a voice you have the speaker's consent to use. Needs [uv](https://docs.astral.sh/uv/) and ffmpeg. Runs on MLX on Apple Silicon and on PyTorch elsewhere (CUDA when there is a GPU). The first narrated run downloads the model, Whisper and their packages, several GB; later runs reuse them. How to record the clip: `skills/walkthrough-video/references/voice.md`. |
+| `WALKTHROUGH_CLONE_MODEL` | The Hugging Face model the cloned voice uses; it must be a Qwen3-TTS Base model. Default: [`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16) on Apple Silicon, [`Qwen/Qwen3-TTS-12Hz-1.7B-Base`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) elsewhere. On Apple Silicon, [`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit) is a smaller download (3.1 GB against 4.5 GB) that sounded alike to bf16 in one side-by-side listen, though other voices may differ. |
+| `WALKTHROUGH_MAC_VOICE` | A macOS voice, named as `say -v '?'` lists it, that narrates the walkthrough video when `ELEVEN_LABS_API_KEY` and `WALKTHROUGH_CLONE_VOICE` are unset. Unset (and those two unset too): a Kokoro voice narrates it if `WALKTHROUGH_KOKORO_VOICE` is set; otherwise the video is silent, with the narration as subtitles. Premium voices (System Settings → Accessibility → Read & Speak → System voice → Manage Voices…; Spoken Content before macOS 26) sound far better than the built-in ones. |
+| `WALKTHROUGH_KOKORO_VOICE` | A Kokoro speaker, such as `af_heart`, that narrates the walkthrough video locally and for free when none of `ELEVEN_LABS_API_KEY`, `WALKTHROUGH_CLONE_VOICE` or `WALKTHROUGH_MAC_VOICE` is set. Only American (`a…`) and British (`b…`) English speakers can be used; the list is [Kokoro's VOICES.md](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md). Needs [uv](https://docs.astral.sh/uv/) (`brew install uv`). The first narrated run, whether `walkthrough render` or `walkthrough narrate`, downloads the model and its Python packages, about 2 GB and 6 minutes, measured on one cold run in October 2026; later runs reuse them and work offline. |
 | `AI_WORKFLOW_APP_BIN` | Path to the board's `ai-workflow-app` binary. Default: `ai-workflow-app` found on `PATH`. If the path you give does not exist, the board is treated as absent; `PATH` is not searched instead. |
 | `PERMISSION_HOLD_DEADLINE_S` | When a tool call needs permission, the prompt is also posted to the board, and whichever answer comes first wins. This is how many seconds the board side waits. Default: `570`. A value that is not a whole number below `600` uses the default. |
 | `PERMISSION_POLL_INTERVAL_S` | Seconds between checks for the board's answer to that prompt. Default: `3`. |
@@ -216,29 +217,6 @@ the workflow knows them: `WORKFLOW_MOMENT`, `WORKFLOW_TICKET`, `WORKFLOW_BRANCH`
 To see every step that will run, where it comes from and what is switched off, ask Claude to run
 `workflow-hooks list` (the plugin's commands are on the PATH inside a Claude session).
 [`examples/workflow-hooks.json`](examples/workflow-hooks.json) is a starting point.
-
-## iTerm2 pane teammates that never start
-
-A teammate's iTerm2 pane can open and stop at a bare shell prompt, showing a
-`cd … && env … claude …` line that is cut off partway. `mailbox teammates` reports that teammate's
-`pid` as `null`. Claude Code starts a pane teammate by having `it2` type its launch line into the new
-pane. Since Claude Code 2.1.332 that line is over 1024 bytes. When it arrives before the pane's
-shell is ready, macOS keeps only the first 1024 bytes and drops the Return, so the line never runs.
-
-The plugin ships an `it2` shim that works around it. It saves a long launch line to a private temp
-file, which deletes itself when it runs, and has `it2` type a short `sh '<file>'` instead. Every
-other `it2` call goes to the real `it2` unchanged.
-
-To install it, put the shim's directory first on your `PATH`, in the profile of the shell you start
-`claude` from (`~/.zshrc` or `~/.bash_profile`):
-
-```bash
-export PATH="$HOME/.claude/plugins/marketplaces/denormans-workflow/tools/it2-shim:$PATH"
-```
-
-That path is the same for every plugin version. Open a new terminal, check that `command -v it2`
-prints the shim's path, and start `claude` there. A session started before the change still uses the
-real `it2`. To remove the shim, delete that line and open a new terminal.
 
 ## Long-running sessions
 

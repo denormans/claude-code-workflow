@@ -204,3 +204,72 @@ test('CLI: check-tools reports kokoro-voice configured when WALKTHROUGH_KOKORO_V
     }) + '\n'
   )
 })
+
+test('CLI: check-tools reports clone-voice configured when WALKTHROUGH_CLONE_VOICE is set, and unconfigured when empty', () => {
+  const checkClone = (voice: string) =>
+    spawnSync(
+      process.execPath,
+      ['--experimental-transform-types', mainTsPath, 'check-tools', '--require', 'clone-voice'],
+      {
+        encoding: 'utf8',
+        timeout: 60_000,
+        env: { PATH: process.env.PATH, WALKTHROUGH_CLONE_VOICE: voice },
+      }
+    )
+  const cloneUse = 'Your own voice, cloned locally from a recording, narrating walkthrough videos'
+  const cloneOnFailure =
+    'STOP and tell the user a cloned voice is configured but the walkthrough narration cannot be voiced with it. Do NOT fall back.'
+
+  const configured = checkClone('/x/ref.wav')
+  assert.equal(configured.status, 0)
+  assert.equal(
+    stderrBeyondNodeWarnings(configured.stderr),
+    '✓ clone-voice: configured — Your own voice, cloned locally from a recording, narrating walkthrough videos'
+  )
+  assert.equal(
+    configured.stdout,
+    JSON.stringify({
+      results: [
+        {
+          tool: 'clone-voice',
+          state: 'configured',
+          use: cloneUse,
+          onFailure: cloneOnFailure,
+          env: {
+            present: ['WALKTHROUGH_CLONE_VOICE'],
+            missing: [],
+            accepted: ['WALKTHROUGH_CLONE_VOICE'],
+          },
+        },
+      ],
+      anyFailed: false,
+    }) + '\n'
+  )
+
+  const unconfigured = checkClone('')
+  assert.equal(unconfigured.status, 0)
+  assert.equal(
+    stderrBeyondNodeWarnings(unconfigured.stderr),
+    '· clone-voice: unconfigured — env vars not set: WALKTHROUGH_CLONE_VOICE'
+  )
+  assert.equal(
+    unconfigured.stdout,
+    JSON.stringify({
+      results: [
+        {
+          tool: 'clone-voice',
+          state: 'unconfigured',
+          use: cloneUse,
+          onFailure: cloneOnFailure,
+          env: {
+            present: [],
+            missing: ['WALKTHROUGH_CLONE_VOICE'],
+            accepted: ['WALKTHROUGH_CLONE_VOICE'],
+          },
+          reason: 'env vars not set: WALKTHROUGH_CLONE_VOICE',
+        },
+      ],
+      anyFailed: false,
+    }) + '\n'
+  )
+})
