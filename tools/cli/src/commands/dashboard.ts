@@ -388,14 +388,15 @@ const keyCommand = buildCommand({
 const refreshReturnCommand = buildCommand({
   docs: {
     brief:
-      "Re-point the session root's return link at the terminal this session runs in (no-op outside iTerm2)",
+      "Record the directory this session started in, and re-point the session root's return link at the terminal it runs in (the link needs iTerm2)",
   },
   parameters: {
     flags: {
       cwd: {
         kind: 'parsed',
-        parse: parseNonBlankString('--cwd'),
-        brief: 'Directory the session was launched from (recorded for `claude --resume`)',
+        parse: parseExactNonBlankString('--cwd'),
+        brief:
+          'Directory the session was launched from (recorded in any terminal, for `claude --resume` and the board)',
         optional: true,
       },
       session: sessionFlag,
@@ -410,7 +411,7 @@ const refreshReturnCommand = buildCommand({
 const launchTitleCommand = buildCommand({
   docs: {
     brief:
-      'Open a board-launched session’s root under its launch title (SessionStart hook only; no-op when a root exists)',
+      'Open a board-launched session’s root under its launch title (SessionStart hook only; opens nothing when a root exists)',
   },
   parameters: {
     flags: {
@@ -426,11 +427,18 @@ const launchTitleCommand = buildCommand({
         brief: 'The title the board launched it with',
         optional: false,
       },
+      cwd: {
+        kind: 'parsed',
+        parse: parseExactNonBlankString('--cwd'),
+        brief:
+          'Directory the session started in (recorded before the root registers, even when a root exists)',
+        optional: true,
+      },
     },
     positional: { kind: 'tuple', parameters: [] },
   },
-  func(flags: { session: string; title: string }) {
-    runLaunchTitle(flags.session, flags.title)
+  func(flags: { session: string; title: string; cwd?: string }) {
+    runLaunchTitle(flags.session, flags.title, flags.cwd)
   },
 })
 

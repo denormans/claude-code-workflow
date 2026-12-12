@@ -3,7 +3,7 @@
 # a background command it started finishes, so the teammate would never learn how it ended. For an
 # in-process teammate, and for an agent that can't be identified, it refuses:
 #   - a Bash call with run_in_background that doesn't run through `agent-run --agent <own id> --`
-#     or `test-lock --agent <own id> [--beat <session>] --`, each followed by a command word whose
+#     or `test-lock --agent <own id> --`, each followed by a command word whose
 #     end the wake mod reports to the teammate (bin/agent-run, bin/test-lock, hooks/wake.ts)
 #   - every Monitor call, since nothing would wake the teammate when the monitor fired
 # The command must start with agent-run or test-lock, with spaces or tabs between the parts. A
@@ -14,9 +14,8 @@
 # run outside the recorder: work chained after the recorder on the same line, and anything the
 # shell runs while expanding a word after `--`, such as a `$(...)` or backtick command substitution
 # or a `<(...)` or `>(...)` process substitution in the recorded command's own words. Before `--`
-# the only expansion is `~` to a path: the recorder path and the `--beat` value are allowlisted
-# characters, double-quoted text with no `$`, backtick or backslash, or single-quoted text, which
-# the shell takes literally.
+# the only expansion is `~` to a path: the recorder path is allowlisted characters, double-quoted
+# text with no `$`, backtick or backslash, or single-quoted text, which the shell takes literally.
 # A foreground Bash call is refused for the same two kinds of agent when `--` appears anywhere
 # after the literal word `test-lock`, once every own call prefix is removed. The word starts the
 # command or follows any character outside letters, digits, `_`, `.` and `-`, so a prefix word, a
@@ -39,17 +38,16 @@
 # `>out--1.txt`, a commit message quoting a call, a function defined in the same command that
 # forwards its arguments to test-lock), a redirection or any other word between `test-lock` and
 # `--agent` (`test-lock 2>&1 --agent <own id> -- x`), `--agent <own id>` split across lines, and
-# `--beat` anywhere in the call. Split the command, or put `--agent <own id> --` right after the
-# word.
+# any other word between the id and `--`. Split the command, or put `--agent <own id> --` right
+# after the word.
 # These pass, as accepted gaps: a spelling that yields the word, or the `--` token, only at run
 # time (`test""-lock`, `te\st-lock`, `test-loc[k]`, `${T}ck`, `$(printf ...)`, `test-lock -\- x`),
 # a function defined outside the command that forwards its arguments to test-lock, and `xargs` or
 # `find -exec` feeding it arguments. Text that mentions the word with no `--` after it passes
 # (`git add bin/test-lock`, `grep test-lock`), and so does a foreground command with no
 # `test-lock` in it.
-# In a background call, `--beat` is accepted for test-lock only, with a non-empty session id,
-# since agent-run refuses it and would run nothing. The main agent, a pane teammate (its own
-# session, no agent_id) and an ordinary sub-agent pass untouched. Fails open without jq.
+# The main agent, a pane teammate (its own session, no agent_id) and an ordinary sub-agent pass
+# untouched. Fails open without jq.
 
 set -euo pipefail
 
@@ -99,25 +97,22 @@ ONE_LINE_NOTE="Put the command on one line: a newline would run what follows it 
 COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null) || COMMAND=""
 ID_QUOTED="(\"${ACTOR_ID}\"|'${ACTOR_ID}'|${ACTOR_ID})"
 # Everything before `--` is an allowlist, so nothing there can open a word the recorder ends up
-# inside or make another program the command. SAFE is the only unquoted character in the `--beat`
-# value; a double-quoted segment (DQ) may hold anything but `"`, `$`, backtick and backslash, and a
-# single-quoted one anything but `'`. The unquoted recorder path takes SAFE without `=`, since a
-# path word with `=` could be a variable assignment, which would make `--agent` the command. A
-# quoted recorder path may hold spaces and tabs; an unquoted one may not. A newline never reaches
-# these patterns: it is refused first.
-SAFE='[A-Za-z0-9_./~+@%:,=-]'
+# inside or make another program the command. The unquoted recorder path takes PATH_SAFE, which
+# leaves out `=`, since a path word with `=` could be a variable assignment, which would make
+# `--agent` the command. A double-quoted recorder path (DQ) may hold anything but `"`, `$`, backtick
+# and backslash, and a single-quoted one anything but `'`; a quoted path may hold spaces and tabs,
+# an unquoted one may not. A newline never reaches these patterns: it is refused first.
 PATH_SAFE='[A-Za-z0-9_./~+@%:,-]'
 DQ='[^"$`\\]'
 TEST_LOCK="(\"(${DQ}*/)?test-lock\"|'([^']*/)?test-lock'|(${PATH_SAFE}*/)?test-lock)"
 AGENT_RUN="(\"(${DQ}*/)?agent-run\"|'([^']*/)?agent-run'|(${PATH_SAFE}*/)?agent-run)"
-BEAT_VALUE="(${SAFE}+|\"${DQ}+\"|'[^']+')"
 # A separator in the form is a space or a tab; [[:space:]] would admit a newline.
 WS="[ "$'\t'"]"
 # The first token after `--` starts with a letter, `.`, `_`, `/`, `~`, a quote, or digits that a
 # `<` or `>` does not follow (`2to3`, `7`, `7 arg` and a digit before a vertical tab or form feed
 # pass, `2>log` does not). Anything else is refused.
 AFTER_ID="${WS}+--${WS}+([A-Za-z._/~\"']|[0-9]+([^0-9<>]|\$))"
-FORM_PATTERN="^${WS}*(${TEST_LOCK}${WS}+--agent${WS}+${ID_QUOTED}(${WS}+--beat${WS}+${BEAT_VALUE})?|${AGENT_RUN}${WS}+--agent${WS}+${ID_QUOTED})${AFTER_ID}"
+FORM_PATTERN="^${WS}*(${TEST_LOCK}|${AGENT_RUN})${WS}+--agent${WS}+${ID_QUOTED}${AFTER_ID}"
 if [[ "$IS_FOREGROUND_TEST_LOCK" == "true" ]]; then
   # Group 1 is everything up to and including the boundary character before the last own call
   # prefix, group 8 everything after its `--`, so the loop removes the prefixes from the end until

@@ -14,9 +14,10 @@ import {
 // An in-process teammate shares its lead's Claude process, and a background command it starts
 // finishing does not wake it (FLOW-482 design, Premises). `agent-run` and `test-lock --agent`
 // record each such run here, and the wake mod tells the teammate when the run has finished or was
-// lost. A test run in progress keeps its teammate on the busy list; a command run does not, since a
-// dev server would hold its teammate busy for as long as it lives. One file per lead session,
-// written whole under the lead lock.
+// lost. A test run in progress keeps its teammate on the busy list the Stop gate reads; a command
+// run does not, since a dev server would hold its teammate busy for as long as it lives. Either
+// kind is work a lead at rest is recorded as waiting on (dashboard/teammate-turns.ts). One file per
+// lead session, written whole under the lead lock.
 
 const RUNS_FILE = 'agent-runs.json'
 // How long a write waits for the lead lock. test-lock records a start before it takes the machine
@@ -99,8 +100,9 @@ export const finishAgentRun = (leadId: string, runId: string, exitCode: number):
  */
 export const markAgentRunNotified = (leadId: string, runId: string, now: string): boolean => {
   let isMarked = false
-  // Marking a run told never changes busy state (it is already finished or lost), so the board
-  // record is not rebuilt: a slow board would otherwise hold the lock for this write.
+  // Marking a run told never changes which teammates are busy or which runs the lead's wait lists
+  // (the run is already finished or lost), so the board record is not rebuilt: a slow board would
+  // otherwise hold the lock for this write.
   writeLocked(
     leadId,
     (runs) =>
@@ -126,13 +128,17 @@ export const untoldAgentRuns = (leadId: string): (AgentRun & { state: RunState }
     .filter((run) => run.state !== 'running')
 
 /**
- * The agent ids with a test run in progress; a command run never counts. Read without the lock:
- * every writer replaces the file whole.
+ * The runs in progress, of either kind. Read without the lock: every writer replaces the file
+ * whole.
  */
+export const runningAgentRuns = (leadId: string): AgentRun[] =>
+  readAgentRuns(leadId).filter((run) => runState(run) === 'running')
+
+/** The agent ids with a test run in progress; a command run never counts. */
 export const agentsWithRunningRuns = (leadId: string): Set<string> =>
   new Set(
-    readAgentRuns(leadId)
-      .filter((run) => run.kind !== 'command' && runState(run) === 'running')
+    runningAgentRuns(leadId)
+      .filter((run) => run.kind !== 'command')
       .map((run) => run.agentId)
   )
 
@@ -215,15 +221,16 @@ export const readAgentRuns = (leadId: string): AgentRun[] => {
 }
 
 // Told runs are dropped on each write, so the file holds only what is running or still owed.
-// `changesBusyState` says whether the write can change which teammates count as busy; only then
-// does the lead's board record get rebuilt under the lock. One claim attempt that waits at most
-// `waitMs` for the lead lock; a write that can't claim it throws. A file that is unreadable or
-// malformed is never written over: the write throws instead.
+// `rebuildsLeadRecord` says whether the lead's board record is rebuilt under the lock: it is when a
+// write can change which teammates are busy or which runs the lead's wait lists, so a command run's
+// start and finish count. One claim attempt that waits at most `waitMs` for the lead lock; a write
+// that can't claim it throws. A file that is unreadable or malformed is never written over: the
+// write throws instead.
 const writeLocked = (
   leadId: string,
   change: (runs: AgentRun[]) => AgentRun[],
   waitMs: number,
-  changesBusyState = true
+  rebuildsLeadRecord = true
 ): void => {
   const result = updateLeadTeam(
     leadId,
@@ -231,7 +238,7 @@ const writeLocked = (
       const before = readAgentRunsStrict(leadId).filter((run) => run.notifiedAt === undefined)
       const after = change(before)
       atomicWrite(storePath(sessionGlobalScope(leadId), RUNS_FILE), `${JSON.stringify(after)}\n`)
-      return changesBusyState
+      return rebuildsLeadRecord
     },
     waitMs
   )

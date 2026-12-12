@@ -3,7 +3,7 @@ import { dashboardAvailable, flagValueArgs, invokeDashboard } from './invoke.ts'
 import { resolveRawSessionId, tryResolveRawSessionId } from './session-id.ts'
 import { refuseCorruptState, stateFileIsCorrupt, updateState } from './state.ts'
 import { reproducesDeclarationGrammar } from './item.ts'
-import { runRefreshReturn } from './return-link.ts'
+import { resolveStartDirectory, runRefreshReturn } from './return-link.ts'
 import {
   loadRegistry,
   registryLeaves,
@@ -175,6 +175,8 @@ export const runEnter = (
     externalId,
     '--phase',
     phase,
+    // The board falls back to this for a new session's tenant when no existing session or launch record names one; invoke.ts pins the child's own cwd to the home directory.
+    ...flagValueArgs('--start-directory', resolveStartDirectory(rawId)),
   ]
   if (title_ !== undefined) args.push(...flagValueArgs('--title', title_))
   if (parentExternalId !== undefined) args.push('--parent-external-id', parentExternalId)

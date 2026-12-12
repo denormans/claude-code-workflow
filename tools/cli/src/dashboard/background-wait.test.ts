@@ -187,6 +187,35 @@ test('a payload recorded while a teammate is busy clears the wait', () => {
   assert.deepEqual(readCalls(), ['session wait --id leaf-1 --clear'])
 })
 
+test('a teammate’s recorded runs are left out of the payload’s tasks, and the session’s own test run is kept', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  runWait(
+    undefined,
+    JSON.stringify({
+      background_tasks: [
+        { type: 'shell', command: 'test-lock --agent "aimpl-1" -- pnpm test' },
+        { type: 'shell', command: '"/x/bin/agent-run" --agent aimpl-1 -- pnpm dev' },
+        { type: 'shell', command: 'cd /x && CI=1 test-lock --agent aimpl-1 -- pnpm test' },
+        { type: 'shell', command: '"/my dir/bin/test-lock" --agent aimpl-1 -- pnpm test' },
+        {
+          type: 'shell',
+          command: `${'/long/'.repeat(30)}bin/test-lock --agent aimpl-1 -- pnpm test`,
+        },
+        { type: 'shell', command: 'test-lock \\\n--agent aimpl-1 -- pnpm test' },
+        { type: 'shell', command: 'my-test-lock --agent x -- y' },
+        { type: 'shell', command: 'test-lock -- pnpm test' },
+      ],
+    })
+  )
+
+  assert.deepEqual(readCalls(), [
+    `session wait --id leaf-1 --tasks ${JSON.stringify([
+      { type: 'shell', label: 'my-test-lock --agent x -- y' },
+      { type: 'shell', label: 'test-lock -- pnpm test' },
+    ])}`,
+  ])
+})
+
 test('watchedPrTasks names each watched PR', () => {
   watchPr('7', 'a/b')
   watchPr('3', 'a/b')

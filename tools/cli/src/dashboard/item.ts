@@ -8,6 +8,7 @@ import {
 import { claimLockWithin, releaseLockAt } from '../pr-monitor/lock.ts'
 import { sessionGlobalScope, storePath, storeRoot } from '../workflow-store/store.ts'
 import { runEnter } from './enter.ts'
+import { saveLaunchDir } from './return-link.ts'
 import {
   dashboardAvailable,
   flagValueArgs,
@@ -131,14 +132,19 @@ const missingSessionFlagMessage = 'Expected input for flag --session'
 // opens its root in the conversation phase under that title, the way a first `item add` opens one,
 // so the board shows the title before any workflow runs. Like that node it records no title of its
 // own and grants no edit rights, so the first workflow `enter --title` renames it without being
-// refused. A no-op when the session already has a node or there is no board.
-export const runLaunchTitle = (session: string, title: string): void => {
+// refused. Opens nothing when the session already has a node or there is no board. With a board, `cwd`
+// is recorded first, whether or not a node exists, so the root registers with the directory the
+// session started in.
+export const runLaunchTitle = (session: string, title: string, cwd?: string): void => {
   const bin = resolveDashboardBin()
   if (bin === null) {
     return
   }
 
   try {
+    if (cwd !== undefined) {
+      saveLaunchDir(session, cwd)
+    }
     openConversationNodeUnderLock(title, bin, undefined, session)
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)

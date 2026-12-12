@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadState, saveState, stateFilePath } from '../dashboard/state.ts'
+import { hashId, loadState, saveState, stateFilePath } from '../dashboard/state.ts'
 import { loadRegistry, registryFilePath, upsertRegistryNode } from '../dashboard/registry.ts'
 import { runWait } from '../dashboard/background-wait.ts'
 import { stderrBeyondNodeWarnings } from '../testing/subprocess-stderr.ts'
@@ -2485,6 +2485,86 @@ test('CLI: dashboard session refresh-return links the root, reuses the recorded 
   }
 })
 
+test('CLI: dashboard session refresh-return records a --cwd with edge spaces byte for byte, and refuses a blank one', () => {
+  const stubBin = writeBranchingStub(tmpDir, '[]', '')
+  registerRootNode(rawId)
+  const env = {
+    AI_WORKFLOW_APP_BIN: stubBin,
+    CLAUDE_CODE_SESSION_ID: rawId,
+    ITERM_SESSION_ID: 'w1t2p3:CAFE-F00D',
+  }
+
+  const padded = runCli(['dashboard', 'session', 'refresh-return', '--cwd', ' /launch/here '], env)
+  const blank = runCli(['dashboard', 'session', 'refresh-return', '--cwd', '  '], env)
+
+  assert.equal(padded.status, 0, stderrBeyondNodeWarnings(padded.stderr))
+  assert.deepEqual(readCalls(tmpDir), [
+    `link add --session ${rawId} --kind return --label iTerm --url agent-session://iterm/CAFE-F00D?claude=${rawId}&cwd=+%2Flaunch%2Fhere+`,
+  ])
+  assert.equal(blank.status, 252)
+  assert.equal(
+    stderrBeyondNodeWarnings(blank.stderr),
+    'Failed to parse "  " for cwd: --cwd must not be blank'
+  )
+})
+
+test('CLI: dashboard session launch-title --cwd registers the root with that directory', () => {
+  const stubBin = writeConversationStub(tmpDir)
+  const target = `${rawId}-launched`
+
+  const run = runCli(
+    [
+      'dashboard',
+      'session',
+      'launch-title',
+      '--session',
+      target,
+      '--title',
+      'Launched',
+      '--cwd',
+      '/launch/here',
+    ],
+    { AI_WORKFLOW_APP_BIN: stubBin, CLAUDE_CODE_SESSION_ID: target }
+  )
+
+  assert.equal(run.status, 0, stderrBeyondNodeWarnings(run.stderr))
+  const register = readCalls(tmpDir).filter((c) => c.startsWith('session register'))
+  assert.equal(register.length, 1)
+  assert.match(
+    register[0]!,
+    /--phase conversation --start-directory=\/launch\/here --title=Launched$/
+  )
+})
+
+test('CLI: dashboard session launch-title --cwd reports a launch record that cannot be written as a message, exit 1', () => {
+  const stubBin = writeConversationStub(tmpDir)
+  const target = `${rawId}-launched`
+  mkdirSync(storePath(sessionGlobalScope(target), `dashboard-return-${hashId(target)}.json`), {
+    recursive: true,
+  })
+
+  const run = runCli(
+    [
+      'dashboard',
+      'session',
+      'launch-title',
+      '--session',
+      target,
+      '--title',
+      'Launched',
+      '--cwd',
+      '/launch/here',
+    ],
+    { AI_WORKFLOW_APP_BIN: stubBin, CLAUDE_CODE_SESSION_ID: target }
+  )
+
+  assert.equal(run.status, 1)
+  assert.equal(run.stdout, '')
+  assertCleanRefusal(run.stderr)
+  assert.match(stderrBeyondNodeWarnings(run.stderr), /^[A-Z]+: [^\n]*\n?$/)
+  assert.deepEqual(readCalls(tmpDir), [], 'no root is opened with the wrong directory')
+})
+
 test('CLI: dashboard session launch-title opens the root under the title and prints nothing', () => {
   const stubBin = writeConversationStub(tmpDir)
   const target = `${rawId}-launched`
@@ -2503,7 +2583,7 @@ test('CLI: dashboard session launch-title opens the root under the title and pri
     register[0]!,
     new RegExp(
       `^session register --system-id claude-workflow --external-id ${escapeRegExp(target)}_[0-9a-f]{8} ` +
-        '--phase conversation --title=Launched$'
+        `--phase conversation --start-directory=${escapeRegExp(process.cwd())} --title=Launched$`
     )
   )
 })

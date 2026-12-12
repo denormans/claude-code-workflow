@@ -27,7 +27,7 @@ const CONVERSATION_FALLBACK_TEXT = 'Conversation'
  * interactive, is not a teammate, and the board holds no node of any lifecycle for it; a teammate
  * instead leaves its lead's busy list, unless its own payload still lists background work. A
  * failure is reported on stderr and never changes the exit code: a failed record must never fail
- * the turn's end. A lead's `finished` outcome is withheld while one of its teammates is busy
+ * the turn's end. A lead's `finished` outcome is withheld while one of its teammates is mid-turn
  * (teammate-turns.ts, leadTurnFinished), and its `failed` outcome is marked so no teammate
  * re-record can clear or replace it (leadTurnFailed). Both hold also when the process table cannot
  * be read and the session is not known to be a lead.

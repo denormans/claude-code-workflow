@@ -111,8 +111,6 @@ expect "teammate: agent-run after cd is refused" refused Bash true \
   "cd /abs/worktree && agent-run --agent $TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: agent-run around a test-lock" allowed Bash true \
   "agent-run --agent $TEAMMATE -- test-lock -- pnpm test" "$TEAMMATE"
-expect "teammate: agent-run with --beat is refused, since agent-run rejects it" refused Bash true \
-  "agent-run --agent $TEAMMATE --beat s1 -- x" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: agent-run with nothing after -- is refused" refused Bash true \
   "agent-run --agent $TEAMMATE -- " "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: test-lock with nothing after -- is refused" refused Bash true \
@@ -131,8 +129,8 @@ expect "teammate: agent-run with {fd}>&- right after -- is refused" refused Bash
   "agent-run --agent $TEAMMATE -- {fd}>&-" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: test-lock with {fd}>log right after -- is refused" refused Bash true \
   "test-lock --agent $TEAMMATE -- {fd}>log" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: test-lock --beat with {fd}<in right after -- is refused" refused Bash true \
-  "test-lock --agent $TEAMMATE --beat s1 -- {fd}<in" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
+expect "teammate: test-lock with {fd}<in right after -- is refused" refused Bash true \
+  "test-lock --agent $TEAMMATE -- {fd}<in" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: agent-run with a \$x first token is refused" refused Bash true \
   "agent-run --agent $TEAMMATE -- \$x" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: agent-run with a !x first token is refused" refused Bash true \
@@ -203,18 +201,12 @@ expect "teammate: \${IFS} splitting that makes another program the command is re
   "/usr/bin/touch\${IFS}M\${IFS}/x/agent-run --agent $TEAMMATE -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: a \${x:-...\${IFS}} recorder path is refused" refused Bash true \
   "\${x:-/usr/bin/touch\${IFS}M\${IFS}}/x/agent-run --agent $TEAMMATE -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: a command substitution as the --beat value is refused" refused Bash true \
-  "test-lock --agent $TEAMMATE --beat \$(id) -- x" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: a double-quoted variable as the --beat value is refused" refused Bash true \
-  "test-lock --agent $TEAMMATE --beat \"\$x\" -- x" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: a double-quoted --beat value is allowed" allowed Bash true \
-  "test-lock --agent $TEAMMATE --beat \"s1\" -- x" "$TEAMMATE"
 expect "teammate: an assignment-word recorder path is refused" refused Bash true \
   "PATH=.:/agent-run --agent $TEAMMATE -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: a += assignment-word recorder path is refused" refused Bash true \
   "X+=/agent-run --agent $TEAMMATE -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: an assignment-word test-lock path is refused" refused Bash true \
-  "PATH=.:/test-lock --agent $TEAMMATE --beat s -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
+  "PATH=.:/test-lock --agent $TEAMMATE -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: a double-quoted recorder path holding = is allowed" allowed Bash true \
   "\"X=/agent-run\" --agent $TEAMMATE -- y" "$TEAMMATE"
 expect "teammate: a single-quoted recorder path holding = is allowed" allowed Bash true \
@@ -222,9 +214,7 @@ expect "teammate: a single-quoted recorder path holding = is allowed" allowed Ba
 expect "teammate: an unquoted recorder path with = after a non-name prefix is refused" refused Bash true \
   "./a=b/agent-run --agent $TEAMMATE -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: a cd dir holding = is refused" refused Bash true \
-  "cd /tmp/a=b && test-lock --agent $TEAMMATE --beat s=1 -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: a --beat value may hold =" allowed Bash true \
-  "test-lock --agent $TEAMMATE --beat s=1 -- y" "$TEAMMATE"
+  "cd /tmp/a=b && test-lock --agent $TEAMMATE -- y" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: a cd inside the recorded command is allowed" allowed Bash true \
   "test-lock --agent $TEAMMATE -- bash -c 'cd dir && pnpm test'" "$TEAMMATE"
 expect "teammate: a ~/bin recorder path is allowed" allowed Bash true \
@@ -245,8 +235,8 @@ expect "teammate: a newline after -- is refused" refused Bash true \
   "$(printf 'agent-run --agent %s -- \nsleep 300' "$TEAMMATE")" "$TEAMMATE" "$TEAMMATE_NEWLINE_REFUSAL"
 expect "teammate: a newline between --agent and the id is refused" refused Bash true \
   "$(printf 'agent-run --agent\n%s -- x' "$TEAMMATE")" "$TEAMMATE" "$TEAMMATE_NEWLINE_REFUSAL"
-expect "teammate: a newline after the --beat value is refused" refused Bash true \
-  "$(printf 'test-lock --agent %s --beat s1\n-- pnpm test' "$TEAMMATE")" "$TEAMMATE" "$TEAMMATE_NEWLINE_REFUSAL"
+expect "teammate: a newline after the id is refused" refused Bash true \
+  "$(printf 'test-lock --agent %s\n-- pnpm test' "$TEAMMATE")" "$TEAMMATE" "$TEAMMATE_NEWLINE_REFUSAL"
 expect "teammate: a newline after the command is refused" refused Bash true \
   "$(printf 'agent-run --agent %s -- x\nsleep 300' "$TEAMMATE")" "$TEAMMATE" "$TEAMMATE_NEWLINE_REFUSAL"
 expect "teammate: a carriage return in the command is refused" refused Bash true \
@@ -257,10 +247,6 @@ expect "teammate: agent-run with a redirection right after -- is refused" refuse
   "agent-run --agent $TEAMMATE -- >log 2>&1" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: test-lock with && right after -- is refused" refused Bash true \
   "test-lock --agent $TEAMMATE -- && pnpm test" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: test-lock with an empty --beat value is refused" refused Bash true \
-  "test-lock --agent $TEAMMATE --beat '' -- pnpm test" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: test-lock with a quoted --beat value" allowed Bash true \
-  "test-lock --agent $TEAMMATE --beat 's1' -- pnpm test" "$TEAMMATE"
 expect "teammate: a background test-lock with its own id" allowed Bash true \
   "test-lock --agent $TEAMMATE -- pnpm test" "$TEAMMATE"
 expect "teammate: the id in double quotes" allowed Bash true \
@@ -283,8 +269,8 @@ expect "teammate: a mismatched quote around the path is not the form" refused Ba
   "\"/x/bin/test-lock' --agent $TEAMMATE -- pnpm test" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: a quoted path ending in test-locker is not the form" refused Bash true \
   "\"/x/bin/test-locker\" --agent $TEAMMATE -- pnpm test" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
-expect "teammate: with --beat" allowed Bash true \
-  "test-lock --agent $TEAMMATE --beat s1 -- pnpm test" "$TEAMMATE"
+expect "teammate: test-lock with --beat is refused" refused Bash true \
+  "test-lock --agent $TEAMMATE --beat s1 -- pnpm test" "$TEAMMATE" "$TEAMMATE_BASH_REFUSAL"
 expect "teammate: a foreground pnpm test" allowed Bash false 'pnpm test' "$TEAMMATE"
 
 # --- A foreground test-lock without --agent ---
@@ -361,8 +347,8 @@ expect "teammate: a foreground test-lock with a single-quoted --" refused Bash f
   "test-lock '--' x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
 expect "teammate: a foreground test-lock with a backslash before --" refused Bash false \
   'test-lock \-- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
-expect "teammate: a foreground test-lock with a quoted --beat" refused Bash false \
-  'test-lock "--beat" s -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: a foreground test-lock with a quoted --other" refused Bash false \
+  'test-lock "--other" s -- x' "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
 expect "teammate: a foreground quoted-id test-lock whose --agent is quoted is not the form" refused Bash false \
   "test-lock '--agent' $TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
 expect "teammate: a foreground test-lock after a command substitution without --agent" refused Bash false \
@@ -416,19 +402,19 @@ for glued in "test-lock --agent $TEAMMATE"$'\\\n'"-- -- x" \
   expect "teammate: a continuation-only separator is refused: ${glued//$'\n'/<nl>}" refused Bash false \
     "$glued" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
 done
-expect "teammate: an own-id call with --beat after --agent is an over-match" refused Bash false \
-  "test-lock --agent $TEAMMATE --beat s -- node --test x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
-# A --beat value cannot end a command, a quote or a substitution and so hide a real call.
-for hiding in "test-lock --agent $TEAMMATE --beat x;test-lock -- y" \
-  "test-lock --agent $TEAMMATE --beat x|test-lock -- y" \
-  "test-lock --agent $TEAMMATE --beat x&test-lock -- y" \
-  "test-lock --agent $TEAMMATE --beat (x);test-lock -- y" \
-  "echo \"test-lock --agent $TEAMMATE --beat \";test-lock -- y" \
-  "test-lock >\"x test-lock --agent $TEAMMATE --beat a\" -- y" \
-  "cat <<<\"test-lock --agent $TEAMMATE --beat \";test-lock -- y" \
-  "test-lock --agent $TEAMMATE --beat \$(test-lock\${IFS}--\${IFS}y)" \
-  "test-lock --agent $TEAMMATE --beat \`test-lock -- y\`"; do
-  expect "teammate: a --beat value hiding a call is refused: $hiding" refused Bash false \
+expect "teammate: an own-id call with --other after --agent is an over-match" refused Bash false \
+  "test-lock --agent $TEAMMATE --other s -- node --test x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+# A --other value cannot end a command, a quote or a substitution and so hide a real call.
+for hiding in "test-lock --agent $TEAMMATE --other x;test-lock -- y" \
+  "test-lock --agent $TEAMMATE --other x|test-lock -- y" \
+  "test-lock --agent $TEAMMATE --other x&test-lock -- y" \
+  "test-lock --agent $TEAMMATE --other (x);test-lock -- y" \
+  "echo \"test-lock --agent $TEAMMATE --other \";test-lock -- y" \
+  "test-lock >\"x test-lock --agent $TEAMMATE --other a\" -- y" \
+  "cat <<<\"test-lock --agent $TEAMMATE --other \";test-lock -- y" \
+  "test-lock --agent $TEAMMATE --other \$(test-lock\${IFS}--\${IFS}y)" \
+  "test-lock --agent $TEAMMATE --other \`test-lock -- y\`"; do
+  expect "teammate: a --other value hiding a call is refused: $hiding" refused Bash false \
     "$hiding" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
 done
 expect "teammate: two own-id calls recording options" allowed Bash false \
@@ -464,8 +450,8 @@ for mention in 'grep -rn test-lock --include=*.sh .' 'rg test-lock --hidden' \
 done
 expect "teammate: --agent with its own id split across lines is refused" refused Bash false \
   "test-lock --agent"$'\n'"$TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
-expect "teammate: --beat before --agent is refused" refused Bash false \
-  "test-lock --beat s --agent $TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
+expect "teammate: --other before --agent is refused" refused Bash false \
+  "test-lock --other s --agent $TEAMMATE -- x" "$TEAMMATE" "$TEAMMATE_FOREGROUND_REFUSAL"
 expect "teammate: a word ending in test-lock after a dot passes" allowed Bash false \
   'foo.test-lock -- x' "$TEAMMATE"
 expect "teammate: a word ending in test-lock after a dash passes" allowed Bash false \

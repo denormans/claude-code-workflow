@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # test-lock — agents run by this user take turns running tests (FLOW-420).
 #
-#   test-lock [--beat <session id>] -- <command> [args...]
-#   test-lock --agent <agent id> [--beat <session id>] -- <command> [args...]
+#   test-lock -- <command> [args...]
+#   test-lock --agent <agent id> -- <command> [args...]
 #   test-lock --agent <agent id> --no-lock -- <command> [args...]   (used by bin/agent-run)
 #   test-lock status
 #
@@ -12,20 +12,19 @@
 # lock. There is no wait limit: some suites run an hour or more on their own.
 #
 # Each state change is printed to stderr the moment it happens, so the agent knows it is waiting and
-# on whom, and does not retry. While waiting and while running it beats the board session: the
-# session's own waker beats only after tool activity, and an agent waiting on a long background run
-# makes none, so without this the board would mark it hung. A teammate's beat reaches its lead's node
-# too (`dashboard session heartbeat` finds the lead that spawned it), so `--beat` is only for
-# beating a session other than the caller's own.
+# on whom, and does not retry. It tells the board nothing while it waits or runs, apart from the
+# long-run note below. The board learns that a session is waiting from the turn that ended with the
+# run in progress.
 #
 # --agent is for an in-process teammate, which shares its lead's session and is not woken when a
 # background command ends (FLOW-485). With it, the run is recorded in the lead's session store when
 # it starts (`mailbox agent-run start`) and its exit code when it ends, so the wake mod can tell the
-# teammate, and the teammate counts as busy until then. Outside a run that already holds the lock, a
-# run with --agent never execs away: even unlocked it runs as a child, so its end is always
-# recorded. If the start can't be recorded (no CLAUDE_CODE_SESSION_ID, or the store refused), that
-# is said on stderr and the command runs unrecorded. A run whose test-lock is killed before it
-# records an exit code is reported as lost.
+# teammate, and until then the lead's Stop gate counts the teammate as busy, and the lead's card
+# lists the run as what it waits on while the lead is at rest and no teammate is mid-turn. Outside
+# a run that already holds the lock, a run with --agent never execs away: even unlocked it runs as
+# a child, so its end is always recorded. If the start can't be recorded (no
+# CLAUDE_CODE_SESSION_ID, or the store refused), that is said on stderr and the command runs
+# unrecorded. A run whose test-lock is killed before it records an exit code is reported as lost.
 #
 # --no-lock, which needs --agent, is bin/agent-run's path: the same recording and the same child
 # run, but the test lock is never opened, waited for or held, so a long-lived command such as a dev
@@ -49,7 +48,6 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOCK_DIR="${TEST_LOCK_ROOT:-/tmp}/claude-agent-tests-$(id -u)"
 LOCK_FILE="${LOCK_DIR}/lock"
 HOLDER_FILE="${LOCK_DIR}/holder"
-BEAT_SECONDS="${TEST_LOCK_BEAT_SECONDS-300}"
 LONG_SECONDS="${TEST_LOCK_LONG_SECONDS-3600}"
 LONG_POLL_SECONDS=2
 DASHBOARD="${TEST_LOCK_DASHBOARD:-${SCRIPT_DIR}/dashboard}"
@@ -58,19 +56,18 @@ AGENT_ID=""
 RUN_ID=""
 RUN_KIND=test
 CHILD_PID=""
-BEAT_PID=""
 LONG_PID=""
 
 main() {
     case "${1:-}" in
         status) print_status ;;
-        --agent | --beat | --) run_locked "$@" ;;
+        --agent | --) run_locked "$@" ;;
         *) usage ;;
     esac
 }
 
 run_locked() {
-    local beat_session="${CLAUDE_CODE_SESSION_ID:-}" locker waited_from ran_from rc holding="" no_lock=""
+    local locker waited_from ran_from rc holding="" no_lock=""
     if [[ "$1" == "--agent" ]]; then
         [[ "${2:-}" =~ ^[A-Za-z0-9_-]+$ ]] || usage
         AGENT_ID="$2"
@@ -81,21 +78,15 @@ run_locked() {
         no_lock=1
         shift
     fi
-    if [[ "${1:-}" == "--beat" ]]; then
-        [[ -n "${2:-}" ]] || usage
-        beat_session="$2"
-        shift 2
-    fi
     [[ "${1:-}" == "--" && $# -ge 2 ]] || usage
     shift
 
-    # agent-run: record and run, never touch the lock. It beats nobody and times nothing, so the
-    # beat and long-run settings don't apply to it.
+    # agent-run: record and run, never touch the lock. It times nothing, so the long-run setting
+    # doesn't apply to it.
     if [[ -n "$no_lock" ]]; then
         RUN_KIND=command
         run_unlocked "$@"
     fi
-    require_seconds TEST_LOCK_BEAT_SECONDS "$BEAT_SECONDS"
     require_seconds TEST_LOCK_LONG_SECONDS "$LONG_SECONDS"
 
     # A run whose own tests call test-lock would otherwise wait on itself forever.
@@ -115,8 +106,7 @@ run_locked() {
         run_unlocked "$@"
     fi
 
-    start_beat "$beat_session"
-    trap stop_helpers EXIT
+    trap stop_long_watch EXIT
     start_agent_run "$*"
 
     waited_from="$(date +%s)"
@@ -229,28 +219,7 @@ forward_signal() {
     kill -"$1" "$CHILD_PID" 2>/dev/null
 }
 
-start_beat() {
-    [[ -n "$1" ]] || return 0
-    beat_loop "$1" "$$" 9>&- &
-    BEAT_PID=$!
-}
-
-# Beats until test-lock stops it, or until test-lock is gone: a SIGKILLed test-lock runs no EXIT
-# trap, and an orphaned beat would keep a finished session looking alive.
-beat_loop() {
-    local session="$1" parent="$2" sleep_pid=""
-    trap '[[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null; exit 0' TERM
-    while kill -0 "$parent" 2>/dev/null; do
-        sleep "$BEAT_SECONDS" &
-        sleep_pid=$!
-        wait "$sleep_pid"
-        kill -0 "$parent" 2>/dev/null || break
-        "$DASHBOARD" session heartbeat --session "$session" >/dev/null 2>&1
-    done
-}
-
-stop_helpers() {
-    [[ -n "$BEAT_PID" ]] && kill "$BEAT_PID" 2>/dev/null
+stop_long_watch() {
     [[ -n "$LONG_PID" ]] && kill "$LONG_PID" 2>/dev/null
     return 0
 }
@@ -399,8 +368,8 @@ require_seconds() {
 
 usage() {
     cat >&2 <<'EOF'
-usage: test-lock [--beat <session id>] -- <command> [args...]
-       test-lock --agent <agent id> [--beat <session id>] -- <command> [args...]
+usage: test-lock -- <command> [args...]
+       test-lock --agent <agent id> -- <command> [args...]
        test-lock --agent <agent id> --no-lock -- <command> [args...]   (used by agent-run; not for direct use)
        test-lock status
 EOF

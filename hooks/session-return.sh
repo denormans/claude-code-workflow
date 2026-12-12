@@ -1,9 +1,11 @@
 #!/bin/bash
 # SessionStart hook: open a board-launched session's root under its launch title, tell that session to
-# load the board protocol before it replies, then re-point this
-# session's board return link at the iTerm2 session it now runs in.
+# load the board protocol before it replies, then record the directory the session started in (which
+# `dashboard session enter` sends to the board, in any terminal) and re-point this session's board
+# return link at the iTerm2 session it now runs in.
 # The launch title runs first and in this same script: Claude Code runs every matching hook in parallel,
-# and the root has to exist before refresh-return can link it.
+# and the root has to exist before refresh-return can link it. It passes the project directory too, so
+# the root registers with the directory the session started in rather than this hook's own.
 # iTerm2 session ids are not guaranteed to survive an iTerm2 restart or a `claude --resume` in a new tab (FLOW-433).
 # Fail open and silent: this must never block or spam session start. Its only output is the board
 # instruction for a board-launched session at startup.
@@ -45,10 +47,15 @@ has_line_terminator() (
 if [[ "$SOURCE" == "startup" && "${AGENT_SESSION_LAUNCH:-}" == "$SESSION_ID" && -n "${AGENT_SESSION_TITLE:-}" ]]; then
   # A one-token `--title=value` is the only form that keeps a flag-shaped title from being read as a
   # flag, but the parser reads it only for a single-line value; any other title goes as two tokens.
+  cwd_args=()
+  if [[ -n "${CLAUDE_PROJECT_DIR:-}" ]]; then
+    cwd_args=(--cwd "$CLAUDE_PROJECT_DIR")
+  fi
+  # The expansion form keeps an empty array from tripping `set -u` on bash 3.2, the macOS /bin/bash.
   if has_line_terminator "$AGENT_SESSION_TITLE"; then
-    CLAUDE_CODE_SESSION_ID="$SESSION_ID" "${PLUGIN_ROOT}/bin/dashboard" session launch-title --session "$SESSION_ID" --title "$AGENT_SESSION_TITLE" >/dev/null 2>&1 || true
+    CLAUDE_CODE_SESSION_ID="$SESSION_ID" "${PLUGIN_ROOT}/bin/dashboard" session launch-title --session "$SESSION_ID" --title "$AGENT_SESSION_TITLE" ${cwd_args[@]+"${cwd_args[@]}"} >/dev/null 2>&1 || true
   else
-    CLAUDE_CODE_SESSION_ID="$SESSION_ID" "${PLUGIN_ROOT}/bin/dashboard" session launch-title --session "$SESSION_ID" "--title=$AGENT_SESSION_TITLE" >/dev/null 2>&1 || true
+    CLAUDE_CODE_SESSION_ID="$SESSION_ID" "${PLUGIN_ROOT}/bin/dashboard" session launch-title --session "$SESSION_ID" "--title=$AGENT_SESSION_TITLE" ${cwd_args[@]+"${cwd_args[@]}"} >/dev/null 2>&1 || true
   fi
 fi
 
@@ -60,7 +67,7 @@ if [[ "$SOURCE" == "startup" && "${AGENT_SESSION_LAUNCH:-}" == "$SESSION_ID" ]];
     '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
 fi
 
-if [[ -z "${ITERM_SESSION_ID:-}" || -z "${CLAUDE_PROJECT_DIR:-}" ]]; then
+if [[ -z "${CLAUDE_PROJECT_DIR:-}" ]]; then
   exit 0
 fi
 

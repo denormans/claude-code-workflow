@@ -478,7 +478,7 @@ test('runItemAdd: no node for this session — opens a conversation node, then p
 const rootRegisterCall = (session: string, title: string): RegExp =>
   new RegExp(
     `^session register --system-id claude-workflow --external-id ${escapeRegExp(session)}_[0-9a-f]{8} ` +
-      `--phase conversation --title=${escapeRegExp(title)}$`
+      `--phase conversation --start-directory=${escapeRegExp(process.cwd())} --title=${escapeRegExp(title)}$`
   )
 
 test('runLaunchTitle: no node for the session — opens its root under the launch title, no workflow state', () => {

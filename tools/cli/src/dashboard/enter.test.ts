@@ -194,6 +194,7 @@ const captureStderr = (fn: () => void): string => {
 // ---------------------------------------------------------------------------
 
 import { runEnter } from './enter.ts'
+import { runRefreshReturn } from './return-link.ts'
 import { runLeave } from './lifecycle.ts'
 import { loadState, saveState, stateFilePath, type DeferredQuestion } from './state.ts'
 import {
@@ -1454,6 +1455,25 @@ test('runEnter: a keyless enter with --session refreshes that session’s root, 
   const query = new URLSearchParams({ claude: other, cwd: process.cwd() }).toString()
   const expected = `link add --session ${rootId} --kind return --label iTerm --url agent-session://iterm/AAAA-BBBB?${query}`
   assert.deepEqual(linkCalls, [expected, expected])
+})
+
+test('runEnter: registers with the recorded start directory, not the current one', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0)
+
+  runRefreshReturn('/launch/dir')
+  runEnter(undefined, 'debugging', 'T')
+
+  const register = readCalls(tmpDir).find((c) => c.startsWith('session register'))
+  assert.ok(register?.includes('--start-directory=/launch/dir'), register)
+})
+
+test('runEnter: registers with the current directory when none was recorded', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0)
+
+  runEnter(undefined, 'debugging', 'T')
+
+  const register = readCalls(tmpDir).find((c) => c.startsWith('session register'))
+  assert.ok(register?.includes(`--start-directory=${process.cwd()}`), register)
 })
 
 test('runEnter: workflowEntry false — does not mark the workflow entered', () => {

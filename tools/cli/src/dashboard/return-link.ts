@@ -12,9 +12,10 @@ import { hashId } from './state.ts'
 /**
  * Point this session's board root back at the terminal it is running in now. iTerm2 session ids are
  * not guaranteed to survive an iTerm2 restart or a `claude --resume` in a new tab, so this runs on
- * every keyless enter and from the SessionStart hook. A silent no-op when there is no board, no
- * session id, no entered root, no iTerm2 session to return to, or a launch record that exists but
- * cannot be read, is not valid JSON, or has no string `cwd`.
+ * every keyless enter and from the SessionStart hook. `cwd` is recorded in any terminal whenever there
+ * is a board and a session id. The link is a silent no-op when there is no entered root, no iTerm2
+ * session to return to, or a launch record that exists but cannot be read, is not valid JSON, or has
+ * no string `cwd`.
  */
 export const runRefreshReturn = (cwd?: string, session?: string): void => {
   const bin = resolveDashboardBin()
@@ -80,14 +81,21 @@ export const returnUrl = (
   return `agent-session://iterm/${encodeURIComponent(itermUuid)}?${query.toString()}`
 }
 
-const saveLaunchDir = (rawId: string, cwd: string): void => {
+/** The directory this session started in: the recorded one, or the current one when no record can be read. */
+export const resolveStartDirectory = (rawId: string): string => {
+  const launchDir = loadLaunchDir(rawId)
+  return launchDir.kind === 'recorded' ? launchDir.cwd : process.cwd()
+}
+
+export const saveLaunchDir = (rawId: string, cwd: string): void => {
   atomicWrite(storePath(sessionGlobalScope(rawId), launchDirName(rawId)), JSON.stringify({ cwd }))
 }
 
 type LaunchDir = { kind: 'recorded'; cwd: string } | { kind: 'absent' } | { kind: 'unknown' }
 
-// Only an absent record means "not recorded", and the caller then falls back to process.cwd(). A record
-// that is unreadable or malformed is unknown: publishing a guess would supersede a correct live link.
+// An absent record means "not recorded" and both callers use process.cwd(). A record that is unreadable
+// or malformed is unknown: runRefreshReturn makes no link, since a guess would supersede a correct live
+// link, and resolveStartDirectory uses process.cwd().
 const loadLaunchDir = (rawId: string): LaunchDir => {
   const read = loadClassified(sessionGlobalScope(rawId), launchDirName(rawId))
   if (read.kind === 'absent') {

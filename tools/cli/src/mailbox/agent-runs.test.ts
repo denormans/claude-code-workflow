@@ -249,6 +249,39 @@ test('an idle member with a run in progress is busy until the run ends', () => {
   assert.deepEqual(busyInProcessLabels(leadId), [])
 })
 
+test('a lead at rest waits on an idle member’s runs until they end, and on nothing while a member is mid-turn', () => {
+  const own = { type: 'shell', label: 'pnpm build' }
+  const waitOn = (...labels: string[]): string =>
+    `session wait --id lead-leaf --tasks ${JSON.stringify([
+      ...labels.map((label) => ({ type: 'shell', label })),
+      own,
+    ])}`
+  const saveMember = (status: 'idle' | 'running'): void =>
+    writeInProcessTeam(leadId, {
+      owner: OWNER,
+      seq: 1,
+      members: [{ agentId: AGENT, name: 'mate', role: 'workflow:implementer', status }],
+      reports: [],
+    })
+  saveMember('idle')
+  leadStopped(leadId, [own])
+
+  const suite = startAgentRun(leadId, AGENT, 'pnpm test', child.pid!)
+  assert.equal(backendCalls().at(-1), waitOn('mate: pnpm test'))
+  const server = startAgentRun(leadId, AGENT, 'pnpm dev', child.pid!, 'command')
+  assert.equal(backendCalls().at(-1), waitOn('mate: pnpm test', 'mate: pnpm dev'))
+
+  saveMember('running')
+  leadStopped(leadId, [own])
+  assert.equal(backendCalls().at(-1), 'session wait --id lead-leaf --clear')
+
+  saveMember('idle')
+  finishAgentRun(leadId, suite, 0)
+  assert.equal(backendCalls().at(-1), waitOn('mate: pnpm dev'))
+  finishAgentRun(leadId, server, 0)
+  assert.equal(backendCalls().at(-1), waitOn())
+})
+
 const restore = (key: string, value: string | undefined): void => {
   if (value === undefined) {
     delete process.env[key]

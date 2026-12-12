@@ -25,24 +25,24 @@ const BEAT_TIMEOUT_MS = 30_000
 const CLEAR_TIMEOUT_MS = 30_000
 // `dashboard session wait --clear` claims the teammate-turns lock once, waiting up to 55s (LOCK_WAIT_MS
 // in teammate-turns.ts) while a holder makes up to three 5s board calls per leaf, 45s for three
-// leaves, and one `ps` start-time read (PS_TIMEOUT_MS, 10s). Its locked step makes one 5s clear call
-// per leaf, 15s, and nothing runs after it. 55 + 15 = 70s, and 15s of slack keeps contention in the
-// skip path rather than a kill.
+// leaves, and the `ps` start-time reads of its re-record, budgeted 10s together (PS_TIMEOUT_MS, 10s
+// each). Its locked step makes one 5s clear call per leaf, 15s, and nothing runs after it.
+// 55 + 15 = 70s, and 15s of slack keeps contention in the skip path rather than a kill.
 const WAIT_CLEAR_TIMEOUT_MS = 85_000
 // `dashboard session turn-start` claims the teammate-turns lock twice, for the lead's stop tasks and
 // for a teammate's busy entry. Each claim waits up to 55s while a holder makes up to three 5s board
-// calls per leaf, 45s for three leaves, and one `ps` start-time read (PS_TIMEOUT_MS, 10s); a claim
-// then runs its own locked step, which is as long again, and the run ends with one 5s
-// `session turn --clear` per leaf. 2 x (55 + 55) + 15 = 235s, and 15s of slack keeps contention in
-// the skip path rather than a kill.
+// calls per leaf, 45s for three leaves, and the `ps` start-time reads of its re-record, budgeted
+// 10s together (PS_TIMEOUT_MS, 10s each); a claim then runs its own locked step, which is as long
+// again, and the run ends with one 5s `session turn --clear` per leaf. 2 x (55 + 55) + 15 = 235s,
+// and 15s of slack keeps contention in the skip path rather than a kill.
 const TURN_START_TIMEOUT_MS = 250_000
 // `dashboard session teammates-sync` makes three bounded waits and then has 20s of slack, which keeps
 // contention in the skip path rather than a kill. Before the lock, resolving the Claude process
 // reads the process table and the process start time, two `ps` reads (PS_TIMEOUT_MS, 10s each):
 // 20s. The lock wait, up to 55s (LOCK_WAIT_MS in teammate-turns.ts) while a holder makes up to
-// three 5s board calls per leaf, 45s for three leaves, and one `ps` start-time read, 10s. The
-// locked step, which re-records the lead as long again: 55s. Its own file reads and the one atomic
-// write are plain file I/O. 20 + 55 + 55 + 20 = 150s.
+// three 5s board calls per leaf, 45s for three leaves, and the `ps` start-time reads of its
+// re-record, budgeted 10s together. The locked step, which re-records the lead as long again: 55s.
+// Its own file reads and the one atomic write are plain file I/O. 20 + 55 + 55 + 20 = 150s.
 const TEAMMATES_SYNC_TIMEOUT_MS = 150_000
 const AGENT_RUNS_TIMEOUT_MS = 15_000
 const SETTINGS_RECORD_TIMEOUT_MS = 15_000

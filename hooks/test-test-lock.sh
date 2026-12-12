@@ -13,7 +13,7 @@
 # cmp, so a missing or extra trailing newline fails.
 
 set -uo pipefail
-unset TEST_LOCK_HELD CLAUDE_CODE_SESSION_ID TEST_LOCK_ROOT TEST_LOCK_BEAT_SECONDS TEST_LOCK_LONG_SECONDS TEST_LOCK_DASHBOARD TEST_LOCK_MAILBOX
+unset TEST_LOCK_HELD CLAUDE_CODE_SESSION_ID TEST_LOCK_ROOT TEST_LOCK_LONG_SECONDS TEST_LOCK_DASHBOARD TEST_LOCK_MAILBOX
 
 TEST_LOCK="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/bin/test-lock"
 AGENT_RUN="$(dirname "$TEST_LOCK")/agent-run"
@@ -31,10 +31,7 @@ main() {
     case_killed_holder_frees_the_lock
     case_terminating_test_lock_stops_the_command
     case_interrupting_test_lock_stops_the_command
-    case_beats_while_waiting_and_running
-    case_beat_flag_names_the_session
-    case_killed_test_lock_stops_beating
-    case_no_session_no_beat
+    case_sends_no_heartbeat
     case_long_hold_is_flagged_once
     case_long_command_still_posts_a_note
     case_refused_note_is_reported
@@ -51,7 +48,7 @@ main() {
     case_usage_errors
     case_bad_seconds_are_refused
     case_agent_run_never_takes_the_lock
-    case_agent_run_ignores_beat_and_long_settings
+    case_agent_run_ignores_the_long_setting
     case_agent_run_refusals
     case_agent_run_is_recorded
     case_agent_run_finish_is_recorded_after_the_lock_is_released
@@ -194,63 +191,23 @@ case_interrupting_test_lock_stops_the_command() {
     check "int: exits 130" "130" "$rc"
 }
 
-case_beats_while_waiting_and_running() {
-    local dir="${TMP_ROOT}/beats" a_pid
+# TEST_LOCK_BEAT_SECONDS set an earlier release's heartbeat interval; at 1 a heartbeat would land
+# within this case's few seconds of waiting and running.
+case_sends_no_heartbeat() {
+    local dir="${TMP_ROOT}/no-heartbeat" a_pid
     mkdir -p "$dir"
-    write_dashboard_stub "${dir}/dashboard" "${dir}/beats" "${dir}/running"
+    write_dashboard_stub "${dir}/dashboard" "${dir}/calls" "${dir}/running"
     TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- bash -c 'touch "$1"; sleep 4' _ "${dir}/a-started" 2>/dev/null &
     a_pid=$!
     track "$a_pid"
-    wait_for "beats: holder started" 30 test -e "${dir}/a-started" || return
+    wait_for "no heartbeat: holder started" 30 test -e "${dir}/a-started" || return
     CLAUDE_CODE_SESSION_ID=sess-b TEST_LOCK_BEAT_SECONDS=1 TEST_LOCK_DASHBOARD="${dir}/dashboard" \
-        TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- bash -c 'touch "$1"; sleep 3' _ "${dir}/running" 2>/dev/null
+        TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- bash -c 'touch "$1"; sleep 3' _ "${dir}/running" 2>"${dir}/err"
+    check "no heartbeat: the run exits 0" "0" "$?"
     wait "$a_pid"
-    printf 'running session heartbeat --session sess-b\nwaiting session heartbeat --session sess-b\n' > "${dir}/beats.expected"
-    sort -u "${dir}/beats" > "${dir}/beats.unique" 2>/dev/null
-    same_bytes "beats: beats the session both while waiting and while running" "${dir}/beats.expected" "${dir}/beats.unique"
-}
-
-case_beat_flag_names_the_session() {
-    local dir="${TMP_ROOT}/beat-flag" before after
-    mkdir -p "$dir"
-    write_dashboard_stub "${dir}/dashboard" "${dir}/beats" "${dir}/never"
-    CLAUDE_CODE_SESSION_ID=own-session TEST_LOCK_BEAT_SECONDS=1 TEST_LOCK_DASHBOARD="${dir}/dashboard" \
-        TEST_LOCK_ROOT="$dir" "$TEST_LOCK" --beat lead-session -- sleep 3 2>/dev/null
-    printf 'waiting session heartbeat --session lead-session\n' > "${dir}/beats.expected"
-    sort -u "${dir}/beats" > "${dir}/beats.unique" 2>/dev/null
-    same_bytes "beat flag: beats only the named session" "${dir}/beats.expected" "${dir}/beats.unique"
-    before="$(wc -l < "${dir}/beats" 2>/dev/null || echo 0)"
-    sleep 3
-    after="$(wc -l < "${dir}/beats" 2>/dev/null || echo 0)"
-    check "beat flag: beating stops when test-lock exits" "$before" "$after"
-}
-
-case_killed_test_lock_stops_beating() {
-    local dir="${TMP_ROOT}/beat-kill" a_pid before after
-    mkdir -p "$dir"
-    write_dashboard_stub "${dir}/dashboard" "${dir}/beats" "${dir}/never"
-    write_worker "${dir}/worker.sh" "${dir}/started"
-    CLAUDE_CODE_SESSION_ID=sess-k TEST_LOCK_BEAT_SECONDS=1 TEST_LOCK_DASHBOARD="${dir}/dashboard" \
-        TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- "${dir}/worker.sh" 2>/dev/null &
-    a_pid=$!
-    track "$a_pid"
-    wait_for "beat kill: a beat landed" 30 test -s "${dir}/beats" || return
-    kill -KILL "$a_pid"
-    wait "$a_pid" 2>/dev/null
-    sleep 2
-    before="$(wc -l < "${dir}/beats")"
-    sleep 3
-    after="$(wc -l < "${dir}/beats")"
-    check "beat kill: no beat lands once test-lock is SIGKILLed" "$before" "$after"
-}
-
-case_no_session_no_beat() {
-    local dir="${TMP_ROOT}/no-session"
-    mkdir -p "$dir"
-    write_dashboard_stub "${dir}/dashboard" "${dir}/beats" "${dir}/never"
-    TEST_LOCK_BEAT_SECONDS=1 TEST_LOCK_DASHBOARD="${dir}/dashboard" \
-        TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- sleep 3 2>/dev/null
-    check "no session: never beats" "absent" "$([[ -e "${dir}/beats" ]] && echo present || echo absent)"
+    check "no heartbeat: the run waited for the lock" "1" "$(grep -c 'test-lock: waiting' "${dir}/err")"
+    check "no heartbeat: the run had the lock" "1" "$(grep -c 'test-lock: acquired after' "${dir}/err")"
+    check "no heartbeat: the dashboard is never called" "absent" "$([[ -e "${dir}/calls" ]] && echo present || echo absent)"
 }
 
 case_long_hold_is_flagged_once() {
@@ -474,30 +431,34 @@ case_unlocked_run_is_not_flagged() {
 }
 
 case_usage_errors() {
+    local dir="${TMP_ROOT}/usage"
+    mkdir -p "$dir"
     "$TEST_LOCK" >/dev/null 2>&1
     check "usage: no arguments exits 2" "2" "$?"
     "$TEST_LOCK" -- >/dev/null 2>&1
     check "usage: no command exits 2" "2" "$?"
-    "$TEST_LOCK" --beat >/dev/null 2>&1
-    check "usage: --beat with no session exits 2" "2" "$?"
+    TEST_LOCK_ROOT="$dir" "$TEST_LOCK" --beat sess-x -- touch "${dir}/ran" >"${dir}/out" 2>"${dir}/err"
+    check "usage: --beat is not an option: exits 2" "2" "$?"
+    same_bytes "usage: --beat is not an option: nothing on stdout" /dev/null "${dir}/out"
+    printf 'usage: test-lock -- <command> [args...]\n       test-lock --agent <agent id> -- <command> [args...]\n       test-lock --agent <agent id> --no-lock -- <command> [args...]   (used by agent-run; not for direct use)\n       test-lock status\n' > "${dir}/err.expected"
+    same_bytes "usage: --beat is not an option: prints the usage" "${dir}/err.expected" "${dir}/err"
+    check "usage: --beat is not an option: never runs the command" "absent" "$([[ -e "${dir}/ran" ]] && echo present || echo absent)"
     "$TEST_LOCK" pnpm test >/dev/null 2>&1
     check "usage: a command without -- exits 2" "2" "$?"
 }
 
 case_bad_seconds_are_refused() {
-    local dir="${TMP_ROOT}/bad-seconds" name value rc marker
+    local dir="${TMP_ROOT}/bad-seconds" value rc marker
     mkdir -p "$dir"
-    for name in TEST_LOCK_LONG_SECONDS TEST_LOCK_BEAT_SECONDS; do
-        for value in 0900 abc ""; do
-            marker="${dir}/ran-${name}-${#value}-${value:-empty}"
-            env "${name}=${value}" TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- touch "$marker" > "${dir}/out" 2> "${dir}/err"
-            rc=$?
-            check "seconds: ${name}='${value}' exits 2" "2" "$rc"
-            same_bytes "seconds: ${name}='${value}' prints nothing on stdout" /dev/null "${dir}/out"
-            printf "test-lock: %s must be a positive whole number of seconds, got '%s'\n" "$name" "$value" > "${dir}/err.expected"
-            same_bytes "seconds: ${name}='${value}' names the variable and its value" "${dir}/err.expected" "${dir}/err"
-            check "seconds: ${name}='${value}' never runs the command" "absent" "$([[ -e "$marker" ]] && echo present || echo absent)"
-        done
+    for value in 0900 abc ""; do
+        marker="${dir}/ran-${#value}-${value:-empty}"
+        env "TEST_LOCK_LONG_SECONDS=${value}" TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- touch "$marker" > "${dir}/out" 2> "${dir}/err"
+        rc=$?
+        check "seconds: TEST_LOCK_LONG_SECONDS='${value}' exits 2" "2" "$rc"
+        same_bytes "seconds: TEST_LOCK_LONG_SECONDS='${value}' prints nothing on stdout" /dev/null "${dir}/out"
+        printf "test-lock: TEST_LOCK_LONG_SECONDS must be a positive whole number of seconds, got '%s'\n" "$value" > "${dir}/err.expected"
+        same_bytes "seconds: TEST_LOCK_LONG_SECONDS='${value}' names the variable and its value" "${dir}/err.expected" "${dir}/err"
+        check "seconds: TEST_LOCK_LONG_SECONDS='${value}' never runs the command" "absent" "$([[ -e "$marker" ]] && echo present || echo absent)"
     done
 }
 
@@ -585,15 +546,16 @@ case_agent_run_never_takes_the_lock() {
     check "agent-run: the nested test-lock waited for the lock" "1" "$(grep -c 'test-lock: waiting' "${dir}/err2")"
 }
 
-# Neither setting is used by the no-lock path, so a bad one doesn't stop agent-run from recording.
-case_agent_run_ignores_beat_and_long_settings() {
+# The no-lock path doesn't use the long-run setting, so a bad one doesn't stop agent-run from
+# recording.
+case_agent_run_ignores_the_long_setting() {
     local dir="${TMP_ROOT}/agent-run-settings" rc
     make_mailbox_stub "$dir"
     CLAUDE_CODE_SESSION_ID=lead-1 STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" TEST_LOCK_ROOT="$dir" \
-        TEST_LOCK_BEAT_SECONDS=abc TEST_LOCK_LONG_SECONDS=0 "$AGENT_RUN" --agent aimpl-1 -- true >"${dir}/out" 2>"${dir}/err"
+        TEST_LOCK_LONG_SECONDS=0 "$AGENT_RUN" --agent aimpl-1 -- true >"${dir}/out" 2>"${dir}/err"
     rc=$?
-    check "agent-run: invalid beat and long settings don't stop it: exit" "0" "$rc"
-    check "agent-run: invalid beat and long settings don't stop it: recorded" "2" "$(wc -l < "${dir}/log" | tr -d ' ')"
+    check "agent-run: an invalid long setting doesn't stop it: exit" "0" "$rc"
+    check "agent-run: an invalid long setting doesn't stop it: recorded" "2" "$(wc -l < "${dir}/log" | tr -d ' ')"
 }
 
 case_agent_run_refusals() {

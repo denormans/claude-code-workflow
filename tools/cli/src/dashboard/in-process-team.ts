@@ -1,6 +1,6 @@
 // in-process-team.ts and agent-runs.ts import each other, but every cross-reference is used inside
 // a function, never while a module loads, so evaluation order doesn't matter.
-import { agentsWithRunningRuns } from '../mailbox/agent-runs.ts'
+import { agentsWithRunningRuns, runningAgentRuns } from '../mailbox/agent-runs.ts'
 import { claimLockWithin, releaseLockAt } from '../pr-monitor/lock.ts'
 import { readProcessStart } from '../process-table.ts'
 import {
@@ -163,6 +163,37 @@ export const busyInProcessLabels = (leadId: string): string[] => {
   return members
     .filter((member) => member.status === 'running' || running.has(member.agentId))
     .map((member) => member.name)
+}
+
+export interface InProcessActivity {
+  isMidTurn: boolean
+  // Each member's runs in progress, by the member's name. Empty while a member is mid-turn.
+  runs: { name: string; label: string }[]
+}
+
+/**
+ * Whether an in-process member's turn is under way and, when none is, the runs `test-lock --agent`
+ * and `agent-run` recorded for the members that are still in progress. Read without a lock, like
+ * busyInProcessLabels, and an absent, unreadable or malformed snapshot reads as no activity.
+ */
+export const inProcessActivity = (leadId: string): InProcessActivity => {
+  const members = liveInProcessTeam(leadId)?.members ?? []
+  if (members.some((member) => member.status === 'running')) {
+    return { isMidTurn: true, runs: [] }
+  }
+
+  if (members.length === 0) {
+    return { isMidTurn: false, runs: [] }
+  }
+
+  const names = new Map(members.map((member) => [member.agentId, member.name]))
+  const runs = runningAgentRuns(leadId).flatMap((run) => {
+    const name = names.get(run.agentId)
+
+    return name === undefined ? [] : [{ name, label: run.label }]
+  })
+
+  return { isMidTurn: false, runs }
 }
 
 /**

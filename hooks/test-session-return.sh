@@ -97,11 +97,17 @@ ROOT2="$TMP_ROOT/missing"
 make_root "$ROOT2"
 run_hook "$ROOT2" '{}' ITERM_SESSION_ID="w0t0p0:ABC" CLAUDE_PROJECT_DIR="/d"
 check_quiet "no session id"
-run_hook "$ROOT2" '{"session_id":"S1"}' -u ITERM_SESSION_ID CLAUDE_PROJECT_DIR="/d"
-check_quiet "no iTerm id"
 run_hook "$ROOT2" '{"session_id":"S1"}' -u CLAUDE_PROJECT_DIR ITERM_SESSION_ID="w0t0p0:ABC"
 check_quiet "no project dir"
-check "missing session id, iTerm id or project dir: never invoked" "" "$(calls "$ROOT2")"
+check "missing session id or project dir: never invoked" "" "$(calls "$ROOT2")"
+
+# --- Case 2b: no iTerm id -> the folder is still recorded --------------------
+root_no_iterm="$TMP_ROOT/no-iterm"
+make_root "$root_no_iterm"
+run_hook "$root_no_iterm" '{"session_id":"S1"}' -u ITERM_SESSION_ID CLAUDE_PROJECT_DIR="/d"
+check_quiet "no iTerm id"
+check "no iTerm id: refresh-return still records the cwd" \
+  "session refresh-return --session S1 --cwd /d" "$(calls "$root_no_iterm")"
 
 # --- Case 3: failing stub still exits 0 and stays silent ---------------------
 ROOT3="$TMP_ROOT/failing"
@@ -118,7 +124,7 @@ run_hook "$ROOT_L1" '{"session_id":"S1","source":"startup"}' \
   ITERM_SESSION_ID="w0t0p0:ABC" CLAUDE_PROJECT_DIR="/launch/dir"
 check_board_instruction "launched session"
 check "launched session: launch-title first, then refresh-return" \
-  "session launch-title --session S1 --title=Fix the login test
+  "session launch-title --session S1 --title=Fix the login test --cwd /launch/dir
 session refresh-return --session S1 --cwd /launch/dir" "$(calls "$ROOT_L1")"
 
 # --- Launch title without iTerm: still opens the titled root ----------------------------------------
@@ -127,8 +133,9 @@ make_root "$ROOT_L2"
 run_hook "$ROOT_L2" '{"session_id":"S1","source":"startup"}' \
   -u ITERM_SESSION_ID AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="T" CLAUDE_PROJECT_DIR="/d"
 check_board_instruction "launched session outside iTerm"
-check "launched session outside iTerm: launch-title only" \
-  "session launch-title --session S1 --title=T" "$(calls "$ROOT_L2")"
+check "launched session outside iTerm: launch-title, then refresh-return" \
+  "session launch-title --session S1 --title=T --cwd /d
+session refresh-return --session S1 --cwd /d" "$(calls "$ROOT_L2")"
 
 # --- A flag-shaped title is one --title= token, never a flag of the verb -----------------------------
 ROOT_L5="$TMP_ROOT/launch-flag-title"
@@ -137,7 +144,8 @@ run_hook "$ROOT_L5" '{"session_id":"S1","source":"startup"}' \
   -u ITERM_SESSION_ID AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="--help" CLAUDE_PROJECT_DIR="/d"
 check_board_instruction "flag-shaped title"
 check "flag-shaped title: passed as the single token --title=--help" \
-  "session launch-title --session S1 --title=--help" "$(calls "$ROOT_L5")"
+  "session launch-title --session S1 --title=--help --cwd /d
+session refresh-return --session S1 --cwd /d" "$(calls "$ROOT_L5")"
 
 # --- launch-title runs scoped to the launched session; refresh-return keeps the inherited environment ---
 ROOT_L8="$TMP_ROOT/launch-env-unset"
@@ -179,7 +187,8 @@ more" CLAUDE_PROJECT_DIR="/d"
 check_board_instruction "multi-line title"
 check "multi-line title: separate --title token" \
   "session launch-title --session S1 --title --help
-more" "$(calls "$ROOT_L6")"
+more --cwd /d
+session refresh-return --session S1 --cwd /d" "$(calls "$ROOT_L6")"
 for sep_locale in C en_US.UTF-8 ja_JP.eucJP ko_KR.eucKR; do
   for sep_case in "cr:$(printf 'a\rb')" "ls:a${LS}b" "ps:a${PS}b"; do
     sep_name="${sep_case%%:*}"
@@ -194,7 +203,8 @@ for sep_locale in C en_US.UTF-8 ja_JP.eucJP ko_KR.eucKR; do
     run_hook "$ROOT_SEP" '{"session_id":"S1","source":"startup"}' \
       -u ITERM_SESSION_ID LC_ALL="$sep_locale" AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="$sep_title" CLAUDE_PROJECT_DIR="/d"
     check "$sep_name title under $sep_locale: separate --title token" \
-      "session launch-title --session S1 --title $sep_title" "$(calls "$ROOT_SEP")"
+      "session launch-title --session S1 --title $sep_title --cwd /d
+session refresh-return --session S1 --cwd /d" "$(calls "$ROOT_SEP")"
   done
 done
 
@@ -204,7 +214,8 @@ make_root "$ROOT_L11"
 run_hook "$ROOT_L11" '{"session_id":"S1","source":"startup"}' \
   -u ITERM_SESSION_ID AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="" CLAUDE_PROJECT_DIR="/d"
 check_board_instruction "untitled launch"
-check "untitled launch: launch-title never invoked" "" "$(calls "$ROOT_L11")"
+check "untitled launch: launch-title never invoked, refresh-return still runs" \
+  "session refresh-return --session S1 --cwd /d" "$(calls "$ROOT_L11")"
 
 # --- Not claimed: child session, resume, no launch id ------------------------------------------------
 ROOT_L3="$TMP_ROOT/launch-skipped"
@@ -218,7 +229,10 @@ check_quiet "resumed session"
 run_hook "$ROOT_L3" '{"session_id":"S1","source":"startup"}' \
   -u AGENT_SESSION_LAUNCH -u ITERM_SESSION_ID AGENT_SESSION_TITLE="T" CLAUDE_PROJECT_DIR="/d"
 check_quiet "no launch id"
-check "child, resumed or unlaunched: launch-title never invoked" "" "$(calls "$ROOT_L3")"
+check "child, resumed or unlaunched: launch-title never invoked, refresh-return runs for each" \
+  "session refresh-return --session CHILD --cwd /d
+session refresh-return --session S1 --cwd /d
+session refresh-return --session S1 --cwd /d" "$(calls "$ROOT_L3")"
 
 # --- Launch title fails: still silent, refresh-return still runs ------------------------------------
 ROOT_L4="$TMP_ROOT/launch-fails"
@@ -227,8 +241,37 @@ run_hook "$ROOT_L4" '{"session_id":"S1","source":"startup"}' \
   AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="T" ITERM_SESSION_ID="w0t0p0:ABC" CLAUDE_PROJECT_DIR="/d"
 check_board_instruction "launch-title fails"
 check "launch-title fails: refresh-return still runs" \
-  "session launch-title --session S1 --title=T
+  "session launch-title --session S1 --title=T --cwd /d
 session refresh-return --session S1 --cwd /d" "$(calls "$ROOT_L4")"
+
+# --- A titled launch without a project directory passes no --cwd to launch-title ---------------------
+root_no_project_dir="$TMP_ROOT/launch-no-project-dir"
+make_root "$root_no_project_dir"
+run_hook "$root_no_project_dir" '{"session_id":"S1","source":"startup"}' \
+  -u ITERM_SESSION_ID -u CLAUDE_PROJECT_DIR AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="T"
+check_board_instruction "titled launch without a project dir"
+check "titled launch without a project dir: launch-title has no --cwd, refresh-return never runs" \
+  "session launch-title --session S1 --title=T" "$(calls "$root_no_project_dir")"
+
+# --- End to end: the root registers with the project directory exactly as the hook received it --------
+# The real hook and the real bin/dashboard run against a stub board, from a directory other than the
+# project's, and the project is reached through a symlink, which a process working directory would resolve.
+e2e_dir="$TMP_ROOT/e2e"
+mkdir -p "$e2e_dir/project" "$e2e_dir/elsewhere" "$e2e_dir/home"
+ln -s "$e2e_dir/project" "$e2e_dir/project-link"
+e2e_stub="$e2e_dir/board-stub"
+printf '#!/bin/bash\necho "$@" >> "%s/board.log"\ncase "$1 $2" in\n  "session list") echo "[]" ;;\n  *) echo "{\\"id\\":\\"minted\\",\\"parentId\\":null}" ;;\nesac\n' "$e2e_dir" > "$e2e_stub"
+chmod +x "$e2e_stub"
+printf '%s\n' '{"session_id":"S1","source":"startup"}' | (
+  cd "$e2e_dir/elsewhere" &&
+    env -u ITERM_SESSION_ID HOME="$e2e_dir/home" AI_WORKFLOW_APP_BIN="$e2e_stub" \
+      AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="T" CLAUDE_PROJECT_DIR="$e2e_dir/project-link" \
+      "$HOOK_SCRIPT"
+) >"$OUT" 2>"$ERR"
+check "end to end: the real hook exits 0" "0" "$?"
+check "end to end: the first register carries the project directory as received" \
+  "--start-directory=$e2e_dir/project-link" \
+  "$(grep '^session register' "$e2e_dir/board.log" | head -n 1 | grep -o -- '--start-directory=[^ ]*')"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed, $SKIP skipped"

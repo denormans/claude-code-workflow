@@ -260,7 +260,10 @@ test('a teammate whose turn ends with background work stays busy until a turn of
   teammateTurnEnded(leadId, 'mate-1', aliveIdentity(), [SHELL])
 
   assert.deepEqual(busyTeammateLabels(leadId), ['impl'])
-  assert.equal(readCalls().at(-1), 'session wait --id lead-leaf --clear')
+  assert.equal(
+    readCalls().at(-1),
+    `session wait --id lead-leaf --tasks ${JSON.stringify([{ type: 'shell', label: 'impl: pnpm test' }, SHELL])}`
+  )
 
   teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), LATER_THAN_ANY_END)
   teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
@@ -320,6 +323,15 @@ test('a finished turn while a teammate is busy records nothing, and the teammate
   teammateTurnEnded(leadId, 'mate-1', aliveIdentity())
 
   assert.deepEqual(readCalls(), ['session wait --id lead-leaf --clear', SHELL_WAIT, FINISHED_CALL])
+})
+
+test('a finished turn while a teammate only has background work records the outcome', () => {
+  teammateTurnStarted(leadId, 'mate-1', aliveIdentity(), STARTED)
+  teammateTurnEnded(leadId, 'mate-1', aliveIdentity(), [SHELL])
+
+  leadTurnFinished(leadId, 'done')
+
+  assert.deepEqual(readCalls(), [FINISHED_CALL])
 })
 
 test('a teammate that starts after the lead finished clears the wait and the outcome, and its end restores both', () => {

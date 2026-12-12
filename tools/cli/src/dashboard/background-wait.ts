@@ -14,6 +14,15 @@ export interface BackgroundTask {
 const LABEL_MAX = 120
 const TEAMMATE_TYPE = 'teammate'
 const WATCHED_PR_TASK_TYPE = 'pr-monitor'
+// A call to either recorder with --agent: by bare name or path, quoted or not, behind a prefix such
+// as `cd /x && ` or `CI=1 `. It is an in-process teammate's run, whose own record says when it ends
+// (mailbox/agent-runs.ts). This matches the command's text, so it can be wrong both ways. A
+// recorded run it does not match, such as one with a redirection before `--agent` or one started
+// through a variable or a script, keeps its payload copy in the stop tasks beside the recorded run
+// until the lead's next turn. A command it does match is dropped even when no record lists it, such
+// as a run that could not be recorded or a command of the session's own that quotes the form.
+const TEAMMATE_RUN =
+  /(?:^|[^A-Za-z0-9_.-])(?:test-lock|agent-run)["']?(?:\s|\\\n)+--agent(?:\s|\\\n)/
 const LABEL_FIELDS = ['command', 'tool', 'name', 'description'] as const
 const SUBAGENT_LABEL_FIELDS = ['description', 'agent_type'] as const
 
@@ -22,16 +31,19 @@ const SUBAGENT_LABEL_FIELDS = ['description', 'agent_type'] as const
  *
  * `payload` is the Stop hook's JSON text; null means clear; a payload with `recordedBefore` (an
  * ISO instant) is refused. A payload is recorded through `leadStopped`, under the lead's lock: its
- * tasks, or a clear while one of the lead's teammates is busy or when the payload holds no tasks,
- * and nothing at all when the lock cannot be claimed in time. A clear is `clearLeadWait`, one
- * locked step: it removes a recorded Stop older than `recordedBefore` (any Stop when there is
- * none), so a later teammate turn change does not restore the cleared tasks, and clears every own
- * leaf without the bound, which includes a teammate re-record written after the bound on top of
- * that older Stop. With no such Stop it clears each own leaf, limited to a wait recorded before
- * `recordedBefore` when one is given. A lock that cannot be claimed in time changes nothing. Only
- * the session's own leaves are touched, so a caller with no leaf of its own records nothing. A
- * teammate has one only once the board holds a node it owns (permission-hold.sh nests one under
- * its lead when it first asks for a permission); until then its Stop records nothing. It
+ * tasks and any background work the lead's teammates have, or a clear while a teammate is in the
+ * middle of a turn or when there is nothing to list, and nothing at all when the lock cannot be
+ * claimed in time. An in-process teammate's `test-lock --agent` and `agent-run --agent`
+ * commands are dropped from the payload's tasks when `TEAMMATE_RUN` matches them: the payload lists
+ * them as they were when the lead stopped, and `leadStopped` lists the ones still running. A clear
+ * is `clearLeadWait`, one locked step: it removes a recorded Stop older than `recordedBefore` (any
+ * Stop when there is none), so a later teammate turn change does not restore the cleared tasks, and
+ * clears every own leaf without the bound, which includes a teammate re-record written after the
+ * bound on top of that older Stop. With no such Stop it clears each own leaf, limited to a wait
+ * recorded before `recordedBefore` when one is given. A lock that cannot be claimed in time changes
+ * nothing. Only the session's own leaves are touched, so a caller with no leaf of its own records
+ * nothing. A teammate has one only once the board holds a node it owns (permission-hold.sh nests
+ * one under its lead when it first asks for a permission); until then its Stop records nothing. It
  * deliberately omits the lead's leaves, unlike a heartbeat: a teammate's wait on the lead's node
  * would collide with the lead's own record and clear. A teammate's busy turns reach its lead's
  * record through `teammate-turns.ts`, not through the payload. Every board call is quiet, because
@@ -57,7 +69,7 @@ export const runWait = (
     const rawId = resolveRawSessionId(session)
     if (payload !== null) {
       leadStopped(rawId, [
-        ...backgroundTasksFromStopPayload(JSON.parse(payload)),
+        ...backgroundTasksFromStopPayload(withoutTeammateRuns(JSON.parse(payload))),
         ...watchedPrTasks(rawId),
       ])
       return
@@ -108,6 +120,28 @@ export const watchedPrTasks = (rawSessionId: string): BackgroundTask[] =>
       type: WATCHED_PR_TASK_TYPE,
       label: clip(`${pr.repo}#${pr.prNumber}`),
     }))
+
+// The payload without the shell tasks whose raw command is a teammate's recorded run, tested before
+// any label is clipped to LABEL_MAX.
+const withoutTeammateRuns = (payload: unknown): unknown => {
+  if (!isObject(payload) || !Array.isArray(payload.background_tasks)) {
+    return payload
+  }
+
+  return {
+    ...payload,
+    background_tasks: payload.background_tasks.filter(
+      (task) =>
+        !(isObject(task) && typeof task.command === 'string' && TEAMMATE_RUN.test(task.command))
+    ),
+  }
+}
+
+/** A teammate's background task as its lead's card shows it: the teammate's name, then the task. */
+export const teammateTask = (name: string, task: BackgroundTask): BackgroundTask => ({
+  type: task.type,
+  label: clip(`${name}: ${task.label}`),
+})
 
 const firstLabel = (task: Record<string, unknown>): string | undefined => {
   const fields = task.type === 'subagent' ? SUBAGENT_LABEL_FIELDS : LABEL_FIELDS

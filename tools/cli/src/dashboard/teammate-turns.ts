@@ -6,26 +6,30 @@ import {
   sessionGlobalScope,
   storePath,
 } from '../workflow-store/store.ts'
-import type { BackgroundTask } from './background-wait.ts'
-import { busyInProcessLabels } from './in-process-team.ts'
+// This module and background-wait.ts import each other, but every cross-reference is used inside a
+// function, never while a module loads, so evaluation order doesn't matter.
+import { teammateTask, type BackgroundTask } from './background-wait.ts'
+import { busyInProcessLabels, inProcessActivity } from './in-process-team.ts'
 import type { TeammateIdentity } from './lead.ts'
 import { flagValueArgs, invokeDashboardBin, resolveDashboardBin } from './invoke.ts'
 import { loadRegistry, registryLeaves } from './registry.ts'
 
-// A lead's busy teammates, its own last stop tasks and its last `finished` outcome, kept in the
+// A lead's teammate turns, its own last stop tasks and its last `finished` outcome, kept in the
 // lead's session scope. In-process teammates have no turn starts or ends of their own here: the
-// wake mod's team sync saves them (in-process-team.ts), and a running member counts as busy exactly
-// as a pane teammate's open turn does. The engine reports an idle teammate as running, so the lead
-// learns which teammates are busy from the teammates' own turn starts and ends instead of from its
-// Stop payload.
-// A pane teammate whose turn ends while its own Stop payload still lists background work stays busy
-// until a later turn of its own ends with none, or its process exits (FLOW-480): that work is the
-// teammate's, so it wakes the teammate, and the lead is not at rest while it runs.
-// While a lead at rest has a busy teammate, its own leaves carry no wait and no `finished` outcome.
-// The board then derives `working` for the card: with neither, `deriveStatus` (ai-review-tool
-// `packages/core/src/board/status.ts`) falls through to the last-activity test, and a teammate's
-// heartbeat keeps the lead's leaves active (`runHeartbeat`, lifecycle.ts). The last busy teammate's
-// turn end records both again.
+// wake mod's team sync saves them (in-process-team.ts), and a running member is mid-turn exactly as
+// a pane teammate's open turn is. The engine reports an idle teammate as running, so the lead
+// learns which teammates are mid-turn from the teammates' own turn starts and ends instead of from
+// its Stop payload.
+// A pane teammate whose turn ends while its own Stop payload still lists background work stays on
+// the busy list the Stop gate reads until a later turn of its own ends with none, or its process
+// exits (FLOW-480), since that work wakes the teammate; the resting lead's card lists the work in
+// its wait.
+// While a lead at rest has a teammate mid-turn, its own leaves carry no wait and no `finished`
+// outcome. The board then derives `working` for the card: with neither, `deriveStatus`
+// (ai-review-tool `packages/core/src/board/status.ts`) falls through to the last-activity test, and
+// a teammate's heartbeat keeps the lead's leaves active (`runHeartbeat`, lifecycle.ts). With no
+// teammate mid-turn, the leaves carry the teammates' background work, then the lead's own, as the
+// wait, and the `finished` outcome. The last mid-turn teammate's turn end records both again.
 
 const TEAMMATES_FILE = 'teammate-turns.json'
 const STOP_TASKS_FILE = 'stop-tasks.json'
@@ -34,9 +38,11 @@ const FAILED_FILE = 'failed-outcome.json'
 const LOCK_FILE = 'teammate-turns.lock'
 // A holder of the lock makes up to three board calls per own leaf, a wait, an outcome and a failed
 // outcome recorded again, 5s each (DASHBOARD_INVOKE_TIMEOUT_MS), so 45s covers a lead with three
-// leaves, and one `ps` start-time read (PS_TIMEOUT_MS, 10s, process-table.ts) while re-recording
-// adds 10s: 45 + 10 = 55s. hooks/wake.ts sizes its turn-start, wait-clear and teammates-sync
-// timeouts from this.
+// leaves. A re-record makes one `ps` start-time read (PS_TIMEOUT_MS, 10s, process-table.ts) for the
+// snapshot's owner and one for each unfinished recorded run whose process is alive. The bound
+// allows 10s for all of them together: 45 + 10 = 55s covers one that hangs to its timeout, and
+// more than one hanging can outlast it. hooks/wake.ts sizes its turn-start, wait-clear and
+// teammates-sync timeouts from this.
 const LOCK_WAIT_MS = 55_000
 const LOCK_POLL_MS = 50
 
@@ -57,9 +63,9 @@ interface StopTasks {
 
 // The lead's `finished` outcome for the turn that ended at `at`, with the message it carries.
 // `recorded` is the state the last save aimed the lead's leaves at: true for the outcome recorded
-// on them, false for it kept off while a busy teammate works. `unsettled` is true when an outcome
+// on them, false for it kept off while a teammate is mid-turn. `unsettled` is true when an outcome
 // write was attempted and the board did not confirm it on every leaf, so a leaf may hold either
-// state, and stays true across a replacement saved with no write while a teammate is busy.
+// state, and stays true across a replacement saved with no write while a teammate is mid-turn.
 // `boardAt` is an instant taken when the record is built, after any outcome write it follows, and
 // bounds the next clear.
 interface FinishedOutcome {
@@ -81,7 +87,7 @@ interface FailedMarker {
 }
 
 /**
- * A teammate's turn started at `startedAt`: it joins the lead's busy list, and a lead at rest is
+ * A teammate's turn started at `startedAt`: it is mid-turn, and a lead at rest is
  * re-recorded. A start older than the teammate's recorded turn end belongs to a turn that already
  * ended, whatever order the two reached the lock in, so it is dropped.
  */
@@ -105,9 +111,10 @@ export const teammateTurnStarted = (
 
 /**
  * A teammate's turn ended. With no `tasks` it leaves the lead's busy list; with background work its
- * own Stop payload still lists (`tasks`), it stays busy until a later turn of its own ends with
- * none, or its process exits. Either way a lead at rest is re-recorded. The end instant stays on
- * the entry so a start that arrives later for the same turn is recognised.
+ * own Stop payload still lists (`tasks`), it stays on that list until a later turn of its own ends
+ * with none, or its process exits, and a lead at rest lists that work in its wait. Either way a
+ * lead at rest is re-recorded. The end instant stays on the entry so a start that arrives later for
+ * the same turn is recognised.
  */
 export const teammateTurnEnded = (
   leadId: string,
@@ -136,21 +143,23 @@ export const teammateTurnEnded = (
 
 /**
  * The lead's own Stop (runWait): keeps `tasks` so a teammate's turn change can rebuild the lead's
- * wait, and records them on the lead's own leaves unless a live teammate is busy, when the wait is
- * cleared instead. The read and the record are one locked step, so no teammate re-record lands
- * between them.
+ * wait, and records them on the lead's own leaves, after the teammates' background work, unless a
+ * live teammate is mid-turn, when the wait is cleared instead. The read and the record are one
+ * locked step, so no teammate re-record lands between them.
  */
 export const leadStopped = (leadId: string, tasks: BackgroundTask[]): void =>
   withLeadLock(leadId, () => {
     const stop: StopTasks = { at: new Date().toISOString(), tasks }
     atomicWrite(storePath(sessionGlobalScope(leadId), STOP_TASKS_FILE), `${JSON.stringify(stop)}\n`)
-    recordLeadWait(leadId, hasBusyTeammate(leadId, liveTurns(readTurns(leadId))) ? [] : tasks)
+
+    const team = teamActivity(leadId, liveTurns(readTurns(leadId)))
+    recordLeadWait(leadId, waitAtRest(team, tasks))
   })
 
 /**
  * The lead's turn finished with `message` (runTurnEnd): the outcome is kept so a teammate's turn
  * change can withhold or restore it, and recorded on the lead's own leaves unless a live teammate
- * is busy. A write the board did not confirm on every leaf is saved as unsettled, for the next
+ * is mid-turn. A write the board did not confirm on every leaf is saved as unsettled, for the next
  * re-record that writes an outcome; so is a busy lead's record that replaces an unsettled one,
  * since no write has settled the board. The new turn has finished, so an earlier `failed` marker
  * is removed. One locked step, like leadStopped. A lock that cannot be claimed records nothing.
@@ -158,12 +167,12 @@ export const leadStopped = (leadId: string, tasks: BackgroundTask[]): void =>
 export const leadTurnFinished = (leadId: string, message: string | undefined): void =>
   withLeadLock(leadId, () => {
     const at = new Date().toISOString()
-    const isBusy = hasBusyTeammate(leadId, liveTurns(readTurns(leadId)))
+    const isMidTurn = teamActivity(leadId, liveTurns(readTurns(leadId))).isMidTurn
     rmSync(storePath(sessionGlobalScope(leadId), FAILED_FILE), { force: true })
     const wasUnsettled = readFinished(leadId)?.unsettled === true
-    const isDelivered = isBusy ? !wasUnsettled : recordOwnFinished(leadId, message)
+    const isDelivered = isMidTurn ? !wasUnsettled : recordOwnFinished(leadId, message)
 
-    writeFinished(leadId, finishedAfterWrite(at, message, !isBusy, isDelivered))
+    writeFinished(leadId, finishedAfterWrite(at, message, !isMidTurn, isDelivered))
   })
 
 /**
@@ -244,7 +253,7 @@ export type LeadTeamUpdate = 'saved' | 'unchanged' | 'locked'
 
 /**
  * Runs `body` under the lead lock and, when it reports a change, re-records the lead's own leaves
- * as a teammate turn change does. For the in-process team sync, so the busy state it saves and the
+ * as a teammate turn change does. For the in-process team sync, so the team state it saves and the
  * board record built on it are one locked step. A lock that cannot be claimed changes nothing.
  * `saved` when `body` reported a change, `unchanged` when it did not, and `locked` when the lock
  * could not be claimed and `body` never ran. The claim waits at most `waitMs` when it is given, and
@@ -313,13 +322,14 @@ export const busyTeammateLabels = (leadId: string): string[] =>
 // can be absent (a turn that saved none, a lock claim that was skipped, a turn start that removed
 // them) and then is left alone. Any can also belong to an earlier turn than the lead's current
 // one, while that turn start's forget is queued on the lock or was skipped, and the leaves are then
-// re-recorded from it. While a teammate is busy the leaves carry no wait, and a `finished` outcome
-// is cleared and marked withheld; when none is busy the stop tasks are recorded and a withheld
-// outcome is recorded again. A `failed` marker (leadTurnFailed) means no other outcome is touched,
-// and a marker saved as unsettled is recorded again before anything else, busy or not.
+// re-recorded from it. While a teammate is mid-turn the leaves carry no wait, and a `finished`
+// outcome is cleared and marked withheld; when none is, the teammates' background work and then the
+// stop tasks are recorded and a withheld outcome is recorded again. A `failed` marker
+// (leadTurnFailed) means no other outcome is touched, and a marker saved as unsettled is recorded
+// again before anything else, busy or not.
 // An outcome write the board did not confirm on every leaf may still have landed on some, so the
 // record is saved as unsettled. The next re-record that finds no `failed` marker then writes the
-// `finished` outcome as the busy state calls for, in either direction.
+// `finished` outcome as whether a teammate is mid-turn calls for, in either direction.
 //
 // The clear carries `--recorded-before` the record's `boardAt` (ai-review-tool
 // `packages/services/src/sessions/turn-outcome.ts`, `clearTurnOutcome`'s `recordedBefore`), so the
@@ -340,23 +350,26 @@ const rerecordLead = (leadId: string, turns: Record<string, TeammateTurn>): void
     return
   }
 
-  const isBusy = hasBusyTeammate(leadId, turns)
+  const team = teamActivity(leadId, turns)
   if (stop !== undefined) {
-    recordLeadWait(leadId, isBusy ? [] : stop.tasks)
+    recordLeadWait(leadId, waitAtRest(team, stop.tasks))
   }
 
   if (finished === undefined || readFailed(leadId) !== undefined) {
     return
   }
 
-  if (finished.unsettled !== true && finished.recorded !== isBusy) {
+  if (finished.unsettled !== true && finished.recorded !== team.isMidTurn) {
     return
   }
 
-  const isDelivered = isBusy
+  const isDelivered = team.isMidTurn
     ? clearOwnOutcome(leadId, finished.boardAt)
     : recordOwnFinished(leadId, finished.message)
-  writeFinished(leadId, finishedAfterWrite(finished.at, finished.message, !isBusy, isDelivered))
+  writeFinished(
+    leadId,
+    finishedAfterWrite(finished.at, finished.message, !team.isMidTurn, isDelivered)
+  )
 
   const failed = readFailed(leadId)
   if (failed !== undefined) {
@@ -468,8 +481,32 @@ const busyTurns = (turns: Record<string, TeammateTurn>): TeammateTurn[] =>
     (turn) => turn.endedAt === undefined || (turn.tasks !== undefined && turn.tasks.length > 0)
   )
 
-const hasBusyTeammate = (leadId: string, turns: Record<string, TeammateTurn>): boolean =>
-  busyTurns(turns).length > 0 || busyInProcessLabels(leadId).length > 0
+// The work a lead at rest is waiting on: none while a teammate is mid-turn, since the card then
+// shows the teammate working; otherwise the teammates' background work and then the lead's own.
+const waitAtRest = (team: TeamActivity, ownTasks: BackgroundTask[]): BackgroundTask[] =>
+  team.isMidTurn ? [] : [...team.tasks, ...ownTasks]
+
+interface TeamActivity {
+  isMidTurn: boolean
+  tasks: BackgroundTask[]
+}
+
+// Whether any teammate's turn is under way, and the background work the teammates have: what a pane
+// teammate's own Stop payload listed, and an in-process teammate's recorded runs in progress.
+const teamActivity = (leadId: string, turns: Record<string, TeammateTurn>): TeamActivity => {
+  const paneTurns = Object.values(turns)
+  const inProcess = inProcessActivity(leadId)
+
+  return {
+    isMidTurn: inProcess.isMidTurn || paneTurns.some((turn) => turn.endedAt === undefined),
+    tasks: [
+      ...paneTurns.flatMap((turn) =>
+        (turn.tasks ?? []).map((task) => teammateTask(turn.label, task))
+      ),
+      ...inProcess.runs.map((run) => teammateTask(run.name, { type: 'shell', label: run.label })),
+    ],
+  }
+}
 
 // An entry whose teammate process has exited is dropped: the fact is read now, never scheduled. A
 // teammate interrupted mid-turn fires no Stop, so it stays on its lead's node until its next turn

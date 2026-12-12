@@ -378,7 +378,7 @@ test('CLI: turn-end exits 0 with nothing on stdout when the board fails reading 
       `dashboard: ai-workflow-app ${LIST_UNCLOSED} failed: exit 2\n`,
       0,
       '',
-      `dashboard: ai-workflow-app session register --system-id claude-workflow --external-id ${unopenableExternalId()} --phase conversation --title=Hi. failed: exit 2\n`,
+      `dashboard: ai-workflow-app session register --system-id claude-workflow --external-id ${unopenableExternalId()} --phase conversation --start-directory=${process.cwd()} --title=Hi. failed: exit 2\n`,
     ]
   )
   assert.deepEqual(
