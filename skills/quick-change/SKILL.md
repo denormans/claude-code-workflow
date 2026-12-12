@@ -105,6 +105,12 @@ What needs to change and why. 1-3 sentences.
 The change at a high level — what gets added or modified, and the pattern it
 follows. Interfaces and contracts, not function bodies. Name the prior art it mirrors.
 
+## Visual Design
+Wireframes of each new or changed view, each with a one-line caption,
+and a walkthrough video when the design spans multiple screens or
+interactions. Required when the change adds or changes something a
+person sees; otherwise omit this section.
+
 ## Scope
 Bullet list of what the change touches.
 
@@ -121,6 +127,9 @@ If there are none, say so.
 
 **Diagrams.** None is required. When one helps, put it under the section it explains, written per
 `skills/workflow-guide/references/diagrams.md`.
+
+**Visual design.** Required for visual work: what counts, what to show, when to add a walkthrough
+video, and how to make them are in `skills/workflow-guide/references/visual-design.md`.
 
 **No section restates another.** The overlap to watch is `Scope` against `Proposed Approach`:
 Scope names what the change touches, the approach section says what it does. If one

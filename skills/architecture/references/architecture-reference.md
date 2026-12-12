@@ -187,6 +187,13 @@ Write the architecture document. Use placeholder story names (e.g., "Story 1: ..
 ## Overview
 High-level summary of the technical approach. 2-3 sentences.
 
+## Visual Design
+Wireframes of each new or changed view, each with a one-line caption,
+and a walkthrough video when the design spans multiple screens or
+interactions. Required when the work adds or changes something a
+person sees; otherwise omit this section. How to make them:
+`skills/workflow-guide/references/visual-design.md`.
+
 ## Repos Involved
 Which repos this touches and what role each plays.
 
@@ -300,7 +307,7 @@ a runnable check in the implementation plan (e.g., "if `release-please-action` e
 config, the implementer adds a one-line manifest and we reopen the architecture conversation"). Do not
 file risks as "we'll figure it out later."
 
-Not every section is required — skip sections that don't apply. A simple bug fix might only need Overview, Key Decisions, and a single Story.
+Not every section is required — skip sections that don't apply. Visual Design always applies to visual work. A simple bug fix might only need Overview, Key Decisions, and a single Story.
 
 The Deployment Strategy section is only needed when the work involves new infrastructure, database migrations, or external service connections. Skip it for pure code changes.
 
