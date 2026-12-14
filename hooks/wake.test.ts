@@ -460,6 +460,45 @@ test('a turn end counts as activity', async ($, on) => {
   expect(beats.length).toBe(1)
 })
 
+test('every run that can call the board gets a 5 s limit', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const runs: { argv: string[]; env: Record<string, string> | undefined }[] = []
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.id', () => answer('sess-1'))
+  on('process.run', ($, e) => {
+    runs.push({ argv: [...e.argv], env: e.init?.env })
+    return answer({ exitCode: 0, stdout: '', stderr: '' })
+  })
+  on('tool.call', () => ({ deny: 'stubbed' }))
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'true' })
+  await $.turn.complete({
+    reason: 'answer',
+    answer: '',
+    durationMs: 0,
+    isAborted: false,
+    turnId: 't1',
+  })
+  await clock.advance(60_000)
+  await clock.advance(CHECK_MS)
+
+  const boardRuns = runs.filter(
+    ({ argv }) =>
+      argv[0]?.endsWith('/bin/dashboard') || argv[1] === 'check' || argv[1] === 'agent-runs'
+  )
+  expect(boardRuns.flatMap(({ argv }) => argv)).toEqual(
+    expect.arrayContaining(['wait', 'turn-start', 'heartbeat', 'check'])
+  )
+  expect(boardRuns.map(({ env }) => env)).toEqual(
+    boardRuns.map(() => ({ DASHBOARD_INVOKE_TIMEOUT_MS: '5000' }))
+  )
+})
+
 test('a rejected beat does not cost the tick its check', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)

@@ -61,6 +61,7 @@ make_root() {
 #!/usr/bin/env bash
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 printf 'mailbox %s\n' "$*" >> "$DIR/calls.log"
+printf '%s\n' "${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "$DIR/timeouts.log"
 printf '%s\n' "${GATE_OUTPUT:-allow}"
 exit "${GATE_EXIT:-0}"
 STUB
@@ -68,6 +69,7 @@ STUB
 #!/usr/bin/env bash
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 printf 'dashboard %s\n' "$*" >> "$DIR/calls.log"
+printf '%s\n' "${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "$DIR/timeouts.log"
 cat >> "$DIR/calls.log"
 printf '\n' >> "$DIR/calls.log"
 printf 'dashboard noise\n'
@@ -175,6 +177,13 @@ GATE_OUTPUT=allow run_hook "$ROOT8" "{\"session_id\":\"s8\",\"agent_id\":\"a-8\"
 check "8: a payload with an agent_id runs no command" \
   "" \
   "$(calls_log "$ROOT8")"
+
+# --- 9: the hook's board calls run with a 5 s limit whatever the caller's environment sets ---------
+root_9="$TMP_ROOT/c9"
+make_root "$root_9"
+DASHBOARD_INVOKE_TIMEOUT_MS=75000 GATE_OUTPUT=allow run_hook "$root_9" "{\"session_id\":\"s9\",$TASKS}"
+check "9: every mailbox and dashboard call ran with DASHBOARD_INVOKE_TIMEOUT_MS=5000" "5000" \
+  "$(sort -u "$root_9/timeouts.log")"
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"

@@ -11,7 +11,12 @@ import {
 import { teammateTask, type BackgroundTask } from './background-wait.ts'
 import { busyInProcessLabels, inProcessActivity } from './in-process-team.ts'
 import type { TeammateIdentity } from './lead.ts'
-import { flagValueArgs, invokeDashboardBin, resolveDashboardBin } from './invoke.ts'
+import {
+  flagValueArgs,
+  invokeDashboardBin,
+  lockedInvokeTimeoutMs,
+  resolveDashboardBin,
+} from './invoke.ts'
 import { loadRegistry, registryLeaves } from './registry.ts'
 
 // A lead's teammate turns, its own last stop tasks and its last `finished` outcome, kept in the
@@ -37,12 +42,12 @@ const FINISHED_FILE = 'finished-outcome.json'
 const FAILED_FILE = 'failed-outcome.json'
 const LOCK_FILE = 'teammate-turns.lock'
 // A holder of the lock makes up to three board calls per own leaf, a wait, an outcome and a failed
-// outcome recorded again, 5s each (DASHBOARD_INVOKE_TIMEOUT_MS), so 45s covers a lead with three
-// leaves. A re-record makes one `ps` start-time read (PS_TIMEOUT_MS, 10s, process-table.ts) for the
-// snapshot's owner and one for each unfinished recorded run whose process is alive. The bound
-// allows 10s for all of them together: 45 + 10 = 55s covers one that hangs to its timeout, and
-// more than one hanging can outlast it. hooks/wake.ts sizes its turn-start, wait-clear and
-// teammates-sync timeouts from this.
+// outcome recorded again, 5s each (lockedInvokeTimeoutMs, which only tests change), so 45s covers a
+// lead with three leaves. A re-record makes one `ps` start-time read (PS_TIMEOUT_MS, 10s,
+// process-table.ts) for the snapshot's owner and one for each unfinished recorded run whose process
+// is alive. The bound allows 10s for all of them together: 45 + 10 = 55s covers one that hangs to
+// its timeout, and more than one hanging can outlast it. hooks/wake.ts sizes its turn-start,
+// wait-clear and teammates-sync timeouts from this.
 const LOCK_WAIT_MS = 55_000
 const LOCK_POLL_MS = 50
 
@@ -467,7 +472,12 @@ const onOwnLeaves = (leadId: string, args: (leaf: string) => string[]): boolean 
   const leaves = registryLeaves(loadRegistry(leadId))
   let isDelivered = leaves.length > 0
   for (const leaf of leaves) {
-    if (invokeDashboardBin(bin, args(leaf.internalId), { quiet: true }) === null) {
+    if (
+      invokeDashboardBin(bin, args(leaf.internalId), {
+        quiet: true,
+        timeoutMs: lockedInvokeTimeoutMs(),
+      }) === null
+    ) {
       isDelivered = false
     }
   }

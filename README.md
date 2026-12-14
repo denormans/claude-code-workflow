@@ -104,6 +104,7 @@ These are Claude Code's own settings. The workflow depends on what they do.
 | `WALKTHROUGH_MAC_VOICE` | A macOS voice, named as `say -v '?'` lists it, that narrates the walkthrough video when `ELEVEN_LABS_API_KEY` and `WALKTHROUGH_CLONE_VOICE` are unset. Unset (and those two unset too): a Kokoro voice narrates it if `WALKTHROUGH_KOKORO_VOICE` is set; otherwise the video is silent, with the narration as subtitles. Premium voices (System Settings → Accessibility → Read & Speak → System voice → Manage Voices…; Spoken Content before macOS 26) sound far better than the built-in ones. |
 | `WALKTHROUGH_KOKORO_VOICE` | A Kokoro speaker, such as `af_heart`, that narrates the walkthrough video locally and for free when none of `ELEVEN_LABS_API_KEY`, `WALKTHROUGH_CLONE_VOICE` or `WALKTHROUGH_MAC_VOICE` is set. Only American (`a…`) and British (`b…`) English speakers can be used; the list is [Kokoro's VOICES.md](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md). Needs [uv](https://docs.astral.sh/uv/) (`brew install uv`). The first narrated run, whether `walkthrough render` or `walkthrough narrate`, downloads the model and its Python packages, about 2 GB and 6 minutes, measured on one cold run in October 2026; later runs reuse them and work offline. |
 | `AI_WORKFLOW_APP_BIN` | Path to the board's `ai-workflow-app` binary. Default: `ai-workflow-app` found on `PATH`. If the path you give does not exist, the board is treated as absent; `PATH` is not searched instead. |
+| `DASHBOARD_INVOKE_TIMEOUT_MS` | Milliseconds each board call an agent makes may take. Default: `75000`. Digits only (a positive whole number); anything else, such as `75s`, gives the default. The plugin's hooks always use `5000`, and so does a board call made under the teammate-turns lock, whatever this says; the test script sets `30000` here and for `DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS`. |
 | `PERMISSION_HOLD_DEADLINE_S` | When a tool call needs permission, the prompt is also posted to the board, and whichever answer comes first wins. This is how many seconds the board side waits. Default: `570`. A value that is not a whole number below `600` uses the default. |
 | `PERMISSION_POLL_INTERVAL_S` | Seconds between checks for the board's answer to that prompt. Default: `3`. |
 
@@ -146,9 +147,9 @@ Only someone running the plugin's own test suite needs these.
 | Variable | What it does |
 |---|---|
 | `TEST_CONCURRENCY` | How many test workers `pnpm test` runs at once. Default: a cap of at most 4, worked out from the machine's size. An explicit value is used as given. |
-| `DASHBOARD_INVOKE_TIMEOUT_MS` | Milliseconds each call to the board binary may take. Default: `5000`; the test script sets `30000`. |
 | `DASHBOARD_OPEN_TIMEOUT_MS` | Milliseconds `dashboard session launch` waits for `open` to hand the link to the Agent Session handler before it kills `open` and reports an unknown outcome. Default: `10000`. |
 | `MAILBOX_CHECK_BUDGET_MS` | Replaces the session check's 100-second time budget. Used by tests only. |
+| `DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS` | Replaces the 5000 milliseconds a board call made under the teammate-turns lock may take. Digits only. Used by tests only; the test script sets `30000`. |
 
 ## Workflow stage hooks
 

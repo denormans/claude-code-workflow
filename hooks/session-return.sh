@@ -27,6 +27,8 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# A hook has a time budget of its own, so its board calls get 5 s rather than the CLI's default.
+export DASHBOARD_INVOKE_TIMEOUT_MS=5000
 
 # True when $1 holds a line terminator the CLI parser will not read in a `--flag=value` token. The
 # subshell pins LC_ALL=C so the match is byte-wise in every locale and leaves the caller's untouched.

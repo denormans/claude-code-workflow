@@ -45,6 +45,8 @@ const TURN_START_TIMEOUT_MS = 250_000
 // Its own file reads and the one atomic write are plain file I/O. 20 + 55 + 55 + 20 = 150s.
 const TEAMMATES_SYNC_TIMEOUT_MS = 150_000
 const AGENT_RUNS_TIMEOUT_MS = 15_000
+// The budgets above are sized from 5 s board calls, so every run that can call the board sets it.
+const BOARD_CALL_ENV = { DASHBOARD_INVOKE_TIMEOUT_MS: '5000' }
 const SETTINGS_RECORD_TIMEOUT_MS = 15_000
 const IN_PROCESS_KIND = 'in_process_teammate'
 // `mailbox check` exits 0 on a complete read and 3 on a partial one: there is no board binary, a board
@@ -117,7 +119,7 @@ export const register: Register = (on) => {
               '--session',
               sessionId,
             ],
-            { timeoutMs: WAIT_CLEAR_TIMEOUT_MS }
+            { timeoutMs: WAIT_CLEAR_TIMEOUT_MS, env: BOARD_CALL_ENV }
           )
         )
         .catch(() => undefined)
@@ -138,7 +140,7 @@ export const register: Register = (on) => {
               sessionId,
               ...(isInteractive ? ['--interactive'] : []),
             ],
-            { timeoutMs: TURN_START_TIMEOUT_MS }
+            { timeoutMs: TURN_START_TIMEOUT_MS, env: BOARD_CALL_ENV }
           )
         )
         .catch(() => undefined)
@@ -189,7 +191,7 @@ export const register: Register = (on) => {
 
           const run = await $.process.run(
             [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
-            { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+            { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS, env: BOARD_CALL_ENV }
           )
           recordSent(team, sessionId, sync, run.exitCode)
         })
@@ -229,7 +231,7 @@ export const register: Register = (on) => {
 
           const run = await $.process.run(
             [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
-            { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+            { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS, env: BOARD_CALL_ENV }
           )
           recordSent(team, sessionId, sync, run.exitCode)
         })
@@ -294,7 +296,7 @@ export const register: Register = (on) => {
       if (sync !== undefined) {
         const run = await $.process.run(
           [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
-          { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+          { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS, env: BOARD_CALL_ENV }
         )
         recordSent(team, sessionId, sync, run.exitCode)
       }
@@ -336,7 +338,7 @@ export const register: Register = (on) => {
       if (sync !== undefined) {
         const run = await $.process.run(
           [`${$.plugin.root}/bin/dashboard`, 'session', 'teammates-sync', '--session', sessionId],
-          { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS }
+          { stdin: sync.stdin, timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS, env: BOARD_CALL_ENV }
         )
         recordSent(team, sessionId, sync, run.exitCode)
       }
@@ -401,6 +403,7 @@ export const register: Register = (on) => {
               {
                 stdin: sync.stdin,
                 timeoutMs: TEAMMATES_SYNC_TIMEOUT_MS,
+                env: BOARD_CALL_ENV,
               }
             )
             .catch(() => undefined)
@@ -425,6 +428,7 @@ export const register: Register = (on) => {
         await $.process
           .run([`${$.plugin.root}/bin/dashboard`, 'session', 'heartbeat', '--session', sessionId], {
             timeoutMs: BEAT_TIMEOUT_MS,
+            env: BOARD_CALL_ENV,
           })
           .catch(() => undefined)
       }
@@ -440,7 +444,7 @@ export const register: Register = (on) => {
       // timeout, or if the submit below rejects. An answer is not: it is re-printed until consumed.
       const { exitCode, stdout } = await $.process.run(
         [`${$.plugin.root}/bin/mailbox`, 'check', '--session', sessionId],
-        { timeoutMs: CHECK_TIMEOUT_MS }
+        { timeoutMs: CHECK_TIMEOUT_MS, env: BOARD_CALL_ENV }
       )
 
       const output = stdout.trim()
@@ -761,6 +765,7 @@ const tellAgentRuns = async ($: EngineInterface, sessionId: string): Promise<voi
   const listed = await $.process
     .run([`${$.plugin.root}/bin/mailbox`, 'agent-runs', '--session', sessionId], {
       timeoutMs: AGENT_RUNS_TIMEOUT_MS,
+      env: BOARD_CALL_ENV,
     })
     .catch(() => undefined)
   if (listed === undefined || listed.exitCode !== 0) {
@@ -824,7 +829,7 @@ const markAgentRunTold = async ($: EngineInterface, sessionId: string, runId: st
   await $.process
     .run(
       [`${$.plugin.root}/bin/mailbox`, 'agent-runs', '--session', sessionId, '--notified', runId],
-      { timeoutMs: AGENT_RUNS_TIMEOUT_MS }
+      { timeoutMs: AGENT_RUNS_TIMEOUT_MS, env: BOARD_CALL_ENV }
     )
     .catch(() => undefined)
 }

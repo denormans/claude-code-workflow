@@ -85,6 +85,36 @@ test('a lead at rest has its wait cleared while a teammate is busy and recorded 
   ])
 })
 
+test('a longer DASHBOARD_INVOKE_TIMEOUT_MS does not lengthen a board call under the lock', () => {
+  const hung = join(tmpDir, 'hung-app')
+  writeFileSync(hung, '#!/usr/bin/env bash\nsleep 30\n')
+  chmodSync(hung, 0o755)
+  process.env.AI_WORKFLOW_APP_BIN = hung
+  const savedTimeout = process.env.DASHBOARD_INVOKE_TIMEOUT_MS
+  const savedLockedTimeout = process.env.DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS
+  process.env.DASHBOARD_INVOKE_TIMEOUT_MS = '60000'
+  delete process.env.DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS
+
+  try {
+    const startedAt = Date.now()
+    leadStopped(leadId, [SHELL])
+    const elapsedMs = Date.now() - startedAt
+
+    assert.ok(elapsedMs >= 5_000, `waited the 5 s limit out (${elapsedMs} ms)`)
+    assert.ok(elapsedMs < 20_000, `gave up at the 5 s limit, not the 60 s one (${elapsedMs} ms)`)
+  } finally {
+    if (savedTimeout === undefined) {
+      delete process.env.DASHBOARD_INVOKE_TIMEOUT_MS
+    } else {
+      process.env.DASHBOARD_INVOKE_TIMEOUT_MS = savedTimeout
+    }
+
+    if (savedLockedTimeout !== undefined) {
+      process.env.DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS = savedLockedTimeout
+    }
+  }
+})
+
 test('a lead at rest with no stop tasks is cleared when the last busy teammate ends', () => {
   leadStopped(leadId, [])
 
@@ -156,7 +186,7 @@ test('a teammate turn start released while the lead’s Stop is recording leaves
     ...process.env,
     HOME: homeDir,
     AI_WORKFLOW_APP_BIN: stub,
-    DASHBOARD_INVOKE_TIMEOUT_MS: '60000',
+    DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS: '60000',
   }
   const module = new URL('./teammate-turns.ts', import.meta.url).href
   const run = (code: string, ...args: string[]) =>
@@ -621,7 +651,7 @@ const failedTurnEndWhileHolderBlocked = async (holderCode: string): Promise<stri
     HOME: homeDir,
     AI_WORKFLOW_APP_BIN: stub,
     CLAUDE_CODE_SESSION_ID: leadId,
-    DASHBOARD_INVOKE_TIMEOUT_MS: '60000',
+    DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS: '60000',
     DASHBOARD_TEAMMATE_TURNS_LOCK_WAIT_MS: '300',
     PATH: `${psDir}:${process.env.PATH ?? ''}`,
   }
@@ -665,7 +695,9 @@ const readFinishedFile = (): { boardAt: string } =>
 
 // Deadlines for the cross-process race. The lead stays inside its board call, holding the lock,
 // from CHILD_START until the release, and a teammate waiting on that lock gives up after 55s
-// (LOCK_WAIT_MS), so TEAMMATE_READY + SETTLE stay well below it. Node start-up under a ~15-way
+// (LOCK_WAIT_MS), so TEAMMATE_READY + SETTLE stay well below it. Each test sets
+// DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS to 60s, so that neither the production limit (5s) nor the
+// test script's (30s) ends the lead's call before the release. Node start-up under a ~15-way
 // concurrent suite takes a few seconds; the settle deadline only has to cover one process spawn.
 const CHILD_START_DEADLINE_MS = 20_000
 const TEAMMATE_READY_DEADLINE_MS = 8_000

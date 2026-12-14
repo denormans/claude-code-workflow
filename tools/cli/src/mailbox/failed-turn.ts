@@ -50,8 +50,7 @@ const POST_CLAIM_MS = 2 * DASHBOARD_TIMEOUT_MS
 const MAX_WITHDRAW_ATTEMPTS = 5
 // The board's own refusals to withdraw: an item in a state other than open, draft or ready
 // (released, consumed, ...), one that does not exist, and one whose session is missing, deleted,
-// ended or closed. Each is final, so the withdraw is finished; any other failure never reached the
-// board.
+// ended or closed. Each is final, so the withdraw is finished; any other failure is tried again.
 const PERMANENT_REFUSAL =
   /only open, draft or ready items can be withdrawn|Item not found|Session not found|Session is (deleted|ended|closed)/
 const RECORD_FILENAME = 'failed-turn.json'
@@ -825,7 +824,10 @@ const transact = <T>(
     return outcome.value
   })
 
-const boardPrompt = (record: FailedTurn, remedy: Remedy): string => {
+const boardPrompt = (record: FailedTurn, remedy: Remedy): string =>
+  `${promptBody(record, remedy)}\n\nFailed at ${record.at}`
+
+const promptBody = (record: FailedTurn, remedy: Remedy): string => {
   const lost = record.lastMessage === null ? '' : `\n\nError detail: ${oneLine(record.lastMessage)}`
   if (remedy === 'unproven') {
     return `**This session's turn failed (\`${record.error}\`) and was not resumed.** It could not be told whether a later turn was yours, and resuming over one would interrupt it. Approve this item to resume it.${lost}`

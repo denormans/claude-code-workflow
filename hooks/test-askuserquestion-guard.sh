@@ -77,6 +77,10 @@ run_case "no bin/dashboard at all" "$(make_root e -)" 2 blocked
 run_case "no board, probe given a session id" "$(make_root f "${NEEDS_SESSION//%s/false}")" 0 empty
 run_case "board available, probe given a session id" "$(make_root g "${NEEDS_SESSION//%s/true}")" 2 blocked
 
+# A stub that answers "no board" only when the probe was given a 5 s limit, whatever the caller sets.
+five_seconds='if [ "${DASHBOARD_INVOKE_TIMEOUT_MS:-}" = 5000 ]; then echo "{\"dashboardAvailable\":false}"; else echo "{\"dashboardAvailable\":true}"; fi'
+DASHBOARD_INVOKE_TIMEOUT_MS=75000 run_case "probe runs with a 5 s limit" "$(make_root h "$five_seconds")" 0 empty
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

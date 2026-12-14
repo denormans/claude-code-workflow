@@ -251,6 +251,31 @@ test('a failed post leaves the item unposted until postIfNeeded posts it', () =>
   assert.equal(loadFailedTurn(SESSION)?.boardItemId, 'item-1')
 })
 
+test('the same failure posts the same text again, and another failure posts different text', () => {
+  const prompts: string[] = []
+  const cutOff: PostItem = (_kind, prompt) => {
+    prompts.push(prompt)
+
+    return null
+  }
+  const failedAt = new Date('2026-01-01T00:00:00.000Z')
+
+  recordFailedTurn({ error: 'billing_error' }, SESSION, true, cutOff, failedAt)
+  postIfNeeded(loadFailedTurn(SESSION)!, cutOff)
+  recordFailedTurn(
+    { error: 'billing_error' },
+    'another-session',
+    true,
+    cutOff,
+    new Date('2026-01-01T00:00:05.000Z')
+  )
+
+  assert.equal(prompts.length, 3)
+  assert.equal(prompts[0], prompts[1])
+  assert.notEqual(prompts[2], prompts[0])
+  assert.match(prompts[0], /\n\nFailed at 2026-01-01T00:00:00\.000Z$/)
+})
+
 test('a session that cannot post never calls post', () => {
   const { posted, post } = recordingPost()
 
@@ -1173,29 +1198,33 @@ test('a board session posts an unposted item from mailbox check once and withdra
   const env = { AI_WORKFLOW_APP_BIN: stub, DASHBOARD_INVOKE_TIMEOUT_MS: '60000' }
   const itemCalls = (): string[] =>
     readFileSync(join(boardDir, 'calls.log'), 'utf8')
-      .split('\n')
-      .filter((line) => line.startsWith('item '))
-  const addLine =
-    'item add --session node-1 --type approval --prompt=**This session stopped on `billing_error`.** ' +
-    'Fix the account or sign-in, then approve this item to resume it.'
+      .trimEnd()
+      .split(/\n(?=item |answers )/)
+      .filter((call) => call.startsWith('item '))
+  const addPrefix =
+    'item add --session node-1 --type approval --prompt **This session stopped on `billing_error`.** ' +
+    'Fix the account or sign-in, then approve this item to resume it.\n\nFailed at '
 
   const failed = runMailbox(['turn-failed'], JSON.stringify({ error: 'billing_error' }), env)
   assert.equal(failed.status, 0, failed.stderr)
   assert.equal(loadFailedTurn(SESSION)?.boardItemId, null)
-  assert.deepEqual(itemCalls(), [addLine])
+  const [firstPost] = itemCalls()
+  assert.ok(firstPost?.startsWith(addPrefix), firstPost)
+  assert.match(firstPost, /\nFailed at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+  assert.deepEqual(itemCalls(), [firstPost])
 
   rmSync(join(boardDir, 'fail'))
   const retried = runMailbox(['check'], undefined, env)
   assert.equal(retried.status, 0, retried.stderr)
   assert.equal(loadFailedTurn(SESSION)?.boardItemId, 'item-1')
-  assert.deepEqual(itemCalls(), [addLine, addLine])
+  assert.deepEqual(itemCalls(), [firstPost, firstPost])
 
   runMailbox(['check'], undefined, env)
-  assert.deepEqual(itemCalls(), [addLine, addLine])
+  assert.deepEqual(itemCalls(), [firstPost, firstPost])
 
   const cleared = runMailbox(['turn-succeeded'], undefined, env)
   assert.equal(cleared.status, 0, cleared.stderr)
-  assert.deepEqual(itemCalls(), [addLine, addLine, 'item withdraw --item item-1'])
+  assert.deepEqual(itemCalls(), [firstPost, firstPost, 'item withdraw --item item-1'])
   assert.equal(loadFailedTurn(SESSION), null)
 })
 

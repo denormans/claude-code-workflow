@@ -64,6 +64,7 @@ make_root() {
 DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG="$DIR/config"
 LOG="$DIR/calls.log"
+printf '%s\n' "${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "$DIR/timeouts.log"
 
 case "$1" in
   item)
@@ -208,6 +209,13 @@ run_hold_hook() {
   HOOK_STDOUT=$(printf '%s' "$input" | HOME="$home_dir" CLAUDE_CONFIG_DIR="$home_dir/.claude" \
     PERMISSION_POLL_INTERVAL_S=0 \
     bash "$root/hooks/permission-hold.sh" 2>/dev/null) || HOOK_EXIT=$?
+}
+
+# The posted prompt without its closing "Request id" line.
+prompt_without_request_id() {
+  local text
+  text=$(cat "$1")
+  printf '%s' "${text%$'\n\n'Request id: *}"
 }
 
 echo "=== permission-hold Hook Tests ==="
@@ -779,8 +787,8 @@ check "29: exit 0 for an in-process subagent with a team transcript" "0" "$HOOK_
 check_not_contains "29: an in-process subagent (agent_id set) is not treated as a teammate" \
   "$(calls_log "$ROOT29")" "--parent-session"
 LAST_PROMPT29=$(cat "$ROOT29/bin/last-prompt.txt" 2>/dev/null || printf '')
-check "29: the prompt does not name a teammate" "true" \
-  "$([[ "$LAST_PROMPT29" == '**Bash** is waiting'* ]] && echo true || echo false)"
+check "29: the prompt names the sub-agent by its id, not as a teammate" "true" \
+  "$([[ "$LAST_PROMPT29" == '**Bash** from sub-agent **agent-29** is waiting'* ]] && echo true || echo false)"
 
 # --- 30: a live leaf already exists -> no session enter is minted, even for a teammate --------------
 ROOT30="$TMP_ROOT/c30"
@@ -947,8 +955,8 @@ echo hi
 ```
 
 Approve to run it, reject to deny it. You can also answer in the terminal — whichever lands first wins.'
-check "38: the prompt is exactly the teammate's request" "true" \
-  "$(printf '%s' "$EXPECTED_PROMPT38" | cmp -s - "$ROOT38/bin/last-prompt.txt" && echo true || echo false)"
+check "38: the prompt is exactly the teammate's request, then its request id" "$EXPECTED_PROMPT38" \
+  "$(prompt_without_request_id "$ROOT38/bin/last-prompt.txt")"
 check_contains "38: the item is tagged with the teammate's agent id" \
   "$(calls_log "$ROOT38")" "--agent aimpl-38-0123456789abcdef"
 check_not_contains "38: an in-process teammate does not nest a node of its own" \
@@ -1073,6 +1081,57 @@ check "44: the log records the request and the board's allow, never not-posted" 
   "requested board-allow" "$(log_events "$HOME44")"
 check "44: the answers poll names the posted item" "true" \
   "$([[ "$(calls_log "$ROOT44")" == *"item-44"* ]] && echo true || echo false)"
+
+# --- 45: the hook's board calls run with a 5 s limit whatever the caller's environment sets -------
+root_45="$TMP_ROOT/c45"
+home_45="$TMP_ROOT/c45-home"
+make_root "$root_45"
+mkdir -p "$home_45"
+set_config "$root_45" leaf "leaf-45"
+set_config "$root_45" item-id "item-45"
+set_config "$root_45" answers-line "[dashboard] item item-45 (approval): approved"
+DASHBOARD_INVOKE_TIMEOUT_MS=75000 run_hold_hook "$root_45" "$home_45" "session-45" "Bash" "echo hi" "" "/tmp/proj"
+check "45: every dashboard call ran with DASHBOARD_INVOKE_TIMEOUT_MS=5000" "5000" \
+  "$(sort -u "$root_45/bin/timeouts.log")"
+
+# --- 46: a sub-agent with no teammate name is named by its agent id -----------------------------
+root_46="$TMP_ROOT/c46"
+home_46="$TMP_ROOT/c46-home"
+make_root "$root_46"
+mkdir -p "$home_46"
+set_config "$root_46" leaf "leaf-46"
+set_config "$root_46" item-id "item-46"
+set_config "$root_46" answers-line "[dashboard] item item-46 (approval): approved"
+run_agent_hold_hook "$root_46" "$home_46" "session-46" "agent-46" ""
+expected_prompt_46='**Bash** from sub-agent **agent-46** is waiting for permission in a terminal session.
+
+```
+echo hi
+```
+
+Approve to run it, reject to deny it. You can also answer in the terminal — whichever lands first wins.'
+check "46: the prompt is exactly the sub-agent's request, then its request id" "$expected_prompt_46" \
+  "$(prompt_without_request_id "$root_46/bin/last-prompt.txt")"
+
+# --- 47: two holds for the same command post different text ----------------------------------------
+root_47="$TMP_ROOT/c47"
+home_47="$TMP_ROOT/c47-home"
+make_root "$root_47"
+mkdir -p "$home_47"
+set_config "$root_47" leaf "leaf-47"
+set_config "$root_47" item-id "item-47"
+set_config "$root_47" answers-line "[dashboard] item item-47 (approval): approved"
+run_hold_hook "$root_47" "$home_47" "session-47" "Bash" "echo hi" "" "/tmp/proj"
+first_prompt_47=$(cat "$root_47/bin/last-prompt.txt")
+run_hold_hook "$root_47" "$home_47" "session-47" "Bash" "echo hi" "" "/tmp/proj"
+second_prompt_47=$(cat "$root_47/bin/last-prompt.txt")
+check "47: the second hold for the same command was posted" "0" "$HOOK_EXIT"
+check "47: the first prompt ends in a request id" "true" \
+  "$(printf '%s' "$first_prompt_47" | grep -Eq 'Request id: [0-9]+-[0-9]+-[0-9]+$' && echo true || echo false)"
+check "47: the two prompts differ" "true" \
+  "$([[ -n "$first_prompt_47" && "$first_prompt_47" != "$second_prompt_47" ]] && echo true || echo false)"
+check "47: they differ only in the request id" "$(prompt_without_request_id "$root_47/bin/last-prompt.txt")" \
+  "${first_prompt_47%$'\n\n'Request id: *}"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

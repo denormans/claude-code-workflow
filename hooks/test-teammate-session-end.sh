@@ -35,6 +35,7 @@ make_root() {
 DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG="$DIR/config"
 printf 'CLAUDE_CODE_SESSION_ID=%s %s\n' "${CLAUDE_CODE_SESSION_ID:-}" "$*" >> "$DIR/calls.log"
+printf '%s\n' "${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "$DIR/timeouts.log"
 case "$1 $2" in
   "session status")
     N=$(( $(cat "$DIR/status-n" 2>/dev/null || echo 0) + 1 ))
@@ -279,6 +280,13 @@ sed -i.bak '$ s/^exit 0$/exit 3/' "$ROOT/hooks/teammate-session-end.sh"
 run_end_hook "$ROOT" "$HOME_DIR" "session-16" "$TRANSCRIPT"
 check "16: the hook's own exit status is reported" "3" "$HOOK_EXIT"
 check "16: the detached work still ended the leaf" "1" "$(calls_log "$ROOT" | grep -c 'session end --session leaf-16')"
+
+# --- 17: the hook's board calls, detached ones included, run with a 5 s limit whatever the caller sets ---
+setup_teammate 17
+printf 'leaf-17\n' > "$ROOT/bin/config/leaves"
+DASHBOARD_INVOKE_TIMEOUT_MS=75000 run_end_hook "$ROOT" "$HOME_DIR" "session-17" "$TRANSCRIPT"
+check "17: every dashboard call ran with DASHBOARD_INVOKE_TIMEOUT_MS=5000" "5000" \
+  "$(sort -u "$ROOT/bin/timeouts.log")"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

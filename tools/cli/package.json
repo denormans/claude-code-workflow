@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "DASHBOARD_INVOKE_TIMEOUT_MS=30000 node --experimental-transform-types --test-concurrency=${TEST_CONCURRENCY:-$(node --experimental-transform-types src/test-concurrency/print-cap.ts)} --test 'src/**/*.test.ts'"
+    "test": "DASHBOARD_INVOKE_TIMEOUT_MS=30000 DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS=30000 node --experimental-transform-types --test-concurrency=${TEST_CONCURRENCY:-$(node --experimental-transform-types src/test-concurrency/print-cap.ts)} --test 'src/**/*.test.ts'"
   },
   "dependencies": {
     "@iconify-json/lucide": "1.2.161",

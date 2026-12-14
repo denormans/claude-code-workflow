@@ -39,7 +39,7 @@ make_root() {
   mkdir -p "$root/hooks" "$root/bin"
   cp "$HOOK_SCRIPT" "$root/hooks/session-return.sh"
   chmod +x "$root/hooks/session-return.sh"
-  printf '#!/bin/bash\necho "$@" >> "%s/calls.log"\necho "$1 $2 CLAUDE_CODE_SESSION_ID=${CLAUDE_CODE_SESSION_ID:-}" >> "%s/env.log"\necho stub-stdout\necho stub-stderr >&2\nexit %s\n' "$root" "$root" "$stub_exit" > "$root/bin/dashboard"
+  printf '#!/bin/bash\necho "$@" >> "%s/calls.log"\necho "$1 $2 CLAUDE_CODE_SESSION_ID=${CLAUDE_CODE_SESSION_ID:-}" >> "%s/env.log"\necho "${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "%s/timeouts.log"\necho stub-stdout\necho stub-stderr >&2\nexit %s\n' "$root" "$root" "$root" "$stub_exit" > "$root/bin/dashboard"
   chmod +x "$root/bin/dashboard"
 }
 
@@ -115,6 +115,15 @@ make_root "$ROOT3" 7
 run_hook "$ROOT3" '{"session_id":"S1"}' ITERM_SESSION_ID="w0t0p0:ABC" CLAUDE_PROJECT_DIR="/d"
 check_quiet "failing dashboard"
 check "failing dashboard: the stub was invoked" "session refresh-return --session S1 --cwd /d" "$(calls "$ROOT3")"
+
+# --- Both of the hook's board calls run with a 5 s limit whatever the caller's environment sets ------
+root_timeout="$TMP_ROOT/timeout"
+make_root "$root_timeout"
+run_hook "$root_timeout" '{"session_id":"S1","source":"startup"}' \
+  AGENT_SESSION_LAUNCH="S1" AGENT_SESSION_TITLE="Fix the login test" DASHBOARD_INVOKE_TIMEOUT_MS=75000 \
+  ITERM_SESSION_ID="w0t0p0:ABC" CLAUDE_PROJECT_DIR="/launch/dir"
+check "launch-title and refresh-return ran with DASHBOARD_INVOKE_TIMEOUT_MS=5000" "5000" \
+  "$(sort -u "$root_timeout/timeouts.log")"
 
 # --- Launch title: the launched session at startup -> launch-title, then refresh-return -----------
 ROOT_L1="$TMP_ROOT/launch"

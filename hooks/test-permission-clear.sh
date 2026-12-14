@@ -61,6 +61,7 @@ make_root() {
 DIR="\$(cd "\$(dirname "\$0")" && pwd)"
 LOG="\$DIR/calls.log"
 printf '%s\n' "\$*" >> "\$LOG"
+printf '%s\n' "\${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "\$DIR/timeouts.log"
 if [[ "\$1" == "item" && "\$2" == "withdraw" ]]; then
   exit ${withdraw_exit}
 fi
@@ -321,6 +322,16 @@ check "18: exit 0" "0" "$HOOK_EXIT"
 check "18: the pending state file is removed" "false" \
   "$(file_exists "$HOME18/.claude/workflow-state/permission/session-18")"
 check "18: no withdraw is made for an item that does not exist yet" "" "$(calls_log "$ROOT18")"
+
+# --- 19: the hook's board calls run with a 5 s limit whatever the caller's environment sets --------
+root_19="$TMP_ROOT/c19"
+home_19="$TMP_ROOT/c19-home"
+make_root "$root_19"
+mkdir -p "$home_19/.claude/workflow-state/permission"
+printf '%s %s\n' "item-19" "target-19" > "$home_19/.claude/workflow-state/permission/session-19"
+DASHBOARD_INVOKE_TIMEOUT_MS=75000 run_clear_hook "$root_19" "$home_19" "session-19"
+check "19: every dashboard call ran with DASHBOARD_INVOKE_TIMEOUT_MS=5000" "5000" \
+  "$(sort -u "$root_19/bin/timeouts.log")"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

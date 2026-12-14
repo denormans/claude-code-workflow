@@ -35,6 +35,7 @@ make_root() {
 #!/usr/bin/env bash
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 printf 'mailbox %s\n' "$*" >> "$DIR/calls.log"
+printf '%s\n' "${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "$DIR/timeouts.log"
 cat >> "$DIR/calls.log"
 printf '\n' >> "$DIR/calls.log"
 printf 'mailbox noise\n'
@@ -45,6 +46,7 @@ STUB
 #!/usr/bin/env bash
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 printf 'dashboard %s\n' "$*" >> "$DIR/calls.log"
+printf '%s\n' "${DASHBOARD_INVOKE_TIMEOUT_MS:-unset}" >> "$DIR/timeouts.log"
 cat >> "$DIR/calls.log"
 printf '\n' >> "$DIR/calls.log"
 exit 0
@@ -118,6 +120,13 @@ check "4: a teammate payload with an agent_type and no agent_id records on the b
   "$(calls_log "$ROOT4")"
 run_hook "$ROOT4" '{"session_id":"s3","agent_id":"","error":"server_error"}'
 check "4: an empty agent_id records" "1" "$(calls_log "$ROOT4" | grep -c '^mailbox turn-failed --session s3$')"
+
+# --- 5: the hook's board calls run with a 5 s limit whatever the caller's environment sets --------
+root_5="$TMP_ROOT/c5"
+make_root "$root_5"
+DASHBOARD_INVOKE_TIMEOUT_MS=75000 run_hook "$root_5" '{"session_id":"s5","error":"server_error"}'
+check "5: every mailbox and dashboard call ran with DASHBOARD_INVOKE_TIMEOUT_MS=5000" "5000" \
+  "$(sort -u "$root_5/timeouts.log")"
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"

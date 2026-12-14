@@ -14,6 +14,7 @@ import {
   flagValueArgs,
   invokeDashboard,
   resolveDashboardBin,
+  invocationReport,
   invokeDashboardBin,
   invokeDashboardRaw,
 } from './invoke.ts'
@@ -1338,7 +1339,7 @@ export const runItemFlushDeferred = (
     if (out === null) {
       if (entry.references !== undefined && entry.references.length > 0) {
         process.stderr.write(
-          `dashboard: the post for ${entry.id} failed; it carries ${referenceArgs(entry.references).join(' ')}. ` +
+          `dashboard: the post for ${entry.id} did not complete; it carries ${referenceArgs(entry.references).join(' ')}. ` +
             'It stays queued, and so does every entry after it.\n' +
             'If the failure is a refused reference, keep the question: read it with `dashboard item ' +
             `list-deferred\`, run \`dashboard item drop-deferred --id "${entry.id}" --reason ` +
@@ -1350,15 +1351,15 @@ export const runItemFlushDeferred = (
       return
     }
     const itemId = usableItemId(out)
-    // No usable id back means the post is unconfirmed. The entry stays queued: a re-flush the user
-    // sees twice costs a duplicate item, while removing it on an unconfirmed post costs the question
-    // outright. The duplicate is the safe direction.
+    // No usable id back means the post is unconfirmed. The entry stays queued: removing it on an
+    // unconfirmed post costs the question outright.
     if (itemId === undefined) {
       process.stderr.write(
         `dashboard: the post for ${entry.id} did not return a usable itemId (a non-blank string) — ` +
           'leaving it queued rather than removing it, since an unconfirmed post is not a confirmed ' +
           'one.\n' +
-          'Retry the flush.\n'
+          'Run the same flush again, with the same --context: if the post landed, the board returns ' +
+          'the question it already has, and the flush records it.\n'
       )
       setRequestedExitCode(1)
       reportPartialFlush(itemIds, queue.length)
@@ -1830,9 +1831,7 @@ const actOnEach = (
     if (kind === 'unread') {
       result.unread += 1
     } else if (kind === 'failed') {
-      process.stderr.write(
-        `dashboard: ai-workflow-app ${argsFor(id).join(' ')} failed: ${attempt.detail}\n`
-      )
+      process.stderr.write(invocationReport(argsFor(id), attempt))
       result.failed.push(id)
     }
   }
@@ -1844,7 +1843,7 @@ const reportFailedItems = (verb: 'consume' | 'withdraw', failed: string[]): void
     return
   }
   process.stderr.write(
-    `dashboard: ${verb} --all did not finish: ${String(failed.length)} item(s) failed: ${failed.join(', ')}\n`
+    `dashboard: ${verb} --all did not finish: ${String(failed.length)} item(s) not confirmed: ${failed.join(', ')}\n`
   )
   setRequestedExitCode(1)
 }
@@ -1913,7 +1912,7 @@ const consumeByIdAlone = (item: string): void => {
   }
 
   if (!attempt.detail.includes(missingSessionFlagMessage)) {
-    process.stderr.write(`dashboard: ai-workflow-app ${args.join(' ')} failed: ${attempt.detail}\n`)
+    process.stderr.write(invocationReport(args, attempt))
     setRequestedExitCode(attempt.status ?? 1)
     return
   }

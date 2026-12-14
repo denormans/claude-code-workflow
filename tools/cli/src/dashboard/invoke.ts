@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { spawnSync } from 'node:child_process'
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process'
 import { homedir } from 'node:os'
 import { setRequestedExitCode } from '../runtime-exit-code.ts'
 
@@ -21,6 +21,34 @@ export const resolveDashboardBin = (): string | null => {
   })
   const found = probe.stdout?.trim()
   return found ? found : null
+}
+
+// Longer than the 60 s the board app follows one workflow run of a hosted write, so for a write that
+// is a single run the app gets to say whether it landed. A post with references makes a run for the
+// item and one per reference, and can outlast this.
+const INVOKE_TIMEOUT_MS = 75_000
+
+// For a call made under a lock other processes wait on.
+const LOCKED_INVOKE_TIMEOUT_MS = 5_000
+
+// DASHBOARD_INVOKE_TIMEOUT_MS replaces the default; a value that is not digits making a positive
+// safe integer leaves it.
+const invokeTimeoutMs = (): number =>
+  wholeMilliseconds(process.env.DASHBOARD_INVOKE_TIMEOUT_MS) ?? INVOKE_TIMEOUT_MS
+
+// The limit for a board call made under the teammate-turns lock. DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS
+// replaces it, and only tests set that; DASHBOARD_INVOKE_TIMEOUT_MS has no effect on it.
+export const lockedInvokeTimeoutMs = (): number =>
+  wholeMilliseconds(process.env.DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS) ?? LOCKED_INVOKE_TIMEOUT_MS
+
+const wholeMilliseconds = (value: string | undefined): number | undefined => {
+  if (value === undefined || !/^\d+$/.test(value)) {
+    return undefined
+  }
+
+  const milliseconds = Number(value)
+
+  return Number.isSafeInteger(milliseconds) && milliseconds > 0 ? milliseconds : undefined
 }
 
 const SINGLE_LINE = /^[^\n\r\u2028\u2029]+$/
@@ -55,23 +83,56 @@ export const invokeDashboard = (args: string[]): string | null => {
 // item that was actually posted. (No skill retries a failed dashboard post today, so this isn't
 // preventing a refuse→retry→refuse loop — it's simply that a read failure must not misreport a
 // mutation that succeeded.)
-// Timeout defaults to 5000 ms; override via DASHBOARD_INVOKE_TIMEOUT_MS for testing. The CLI test
-// harness sets 30000 in package.json's `test` script (FLOW-198) — a local stub spawn is not a
-// network call, so no CLI test run by that script uses the 5000 ms production budget.
+// The call is given `opts.timeoutMs` as it is, or else INVOKE_TIMEOUT_MS, which DASHBOARD_INVOKE_TIMEOUT_MS
+// replaces. The CLI test harness sets DASHBOARD_INVOKE_TIMEOUT_MS and DASHBOARD_LOCKED_INVOKE_TIMEOUT_MS
+// to 30000 in package.json's `test` script (FLOW-198); a call made under the teammate-turns lock
+// passes its own limit, which only the second of them changes.
 export const invokeDashboardBin = (
   bin: string,
   args: string[],
-  opts?: { quiet?: boolean }
+  opts?: { quiet?: boolean; timeoutMs?: number }
 ): string | null => {
-  const timeout = parseInt(process.env.DASHBOARD_INVOKE_TIMEOUT_MS ?? '5000', 10)
+  const timeout = opts?.timeoutMs ?? invokeTimeoutMs()
   const result = spawnSync(bin, args, { encoding: 'utf8', timeout, cwd: homedir() })
   if (result.status !== 0) {
-    const detail = result.stderr?.trim() || result.error?.message || `exit ${result.status}`
-    process.stderr.write(`dashboard: ai-workflow-app ${args.join(' ')} failed: ${detail}\n`)
+    process.stderr.write(invocationReport(args, outcomeOf(result)))
     if (!opts?.quiet) setRequestedExitCode(result.status ?? 1)
     return null
   }
   return result.stdout ?? ''
+}
+
+export interface InvocationOutcome {
+  detail: string
+  isUnconfirmed: boolean
+}
+
+// What to print for a call that didn't succeed. A call whose result is unconfirmed may still have
+// reached the board, so it is never reported as failed.
+export const invocationReport = (
+  args: string[],
+  { detail, isUnconfirmed }: InvocationOutcome
+): string =>
+  isUnconfirmed
+    ? `dashboard: ai-workflow-app ${args.join(' ')} could not confirm the result (${detail}). If it was ` +
+      'a change, it may have been saved: check the board before you run it again, and do not post the ' +
+      'same item by hand.\n'
+    : `dashboard: ai-workflow-app ${args.join(' ')} failed: ${detail}\n`
+
+// A call is unconfirmed when the CLI's own time limit killed it, or when the board app says the
+// change may still land; every such message from the app contains MAY_STILL_LAND. The time limit is
+// tested first: the status of a killed call can be 143, and its stderr can hold an unrelated
+// warning, neither of which says why it stopped.
+const MAY_STILL_LAND = 'may still land'
+
+const outcomeOf = (result: SpawnSyncReturns<string>): InvocationOutcome => {
+  const isTimedOut =
+    result.error !== undefined && 'code' in result.error && result.error.code === 'ETIMEDOUT'
+  const stderr = result.stderr?.trim() ?? ''
+  const detail = isTimedOut
+    ? (result.error?.message ?? 'timed out')
+    : stderr || result.error?.message || `exit ${result.status}`
+  return { detail, isUnconfirmed: isTimedOut || stderr.includes(MAY_STILL_LAND) }
 }
 
 // Distinguish "unavailable" (no-op) from "ran". Used by enter/leave/item to gate work when
@@ -87,16 +148,17 @@ export interface DashboardInvocation {
   stdout: string
   status: number | null
   detail: string
+  isUnconfirmed: boolean
 }
 
 export const invokeDashboardRaw = (args: string[]): DashboardInvocation | null => {
   const bin = resolveDashboardBin()
   if (!bin) return null
-  const timeout = parseInt(process.env.DASHBOARD_INVOKE_TIMEOUT_MS ?? '5000', 10)
+  const timeout = invokeTimeoutMs()
   const result = spawnSync(bin, args, { encoding: 'utf8', timeout, cwd: homedir() })
   return {
     stdout: result.stdout ?? '',
     status: result.status,
-    detail: result.stderr?.trim() || result.error?.message || `exit ${result.status}`,
+    ...outcomeOf(result),
   }
 }

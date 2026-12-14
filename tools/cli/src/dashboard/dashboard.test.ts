@@ -234,7 +234,7 @@ test('no session id: runHeartbeat refuses cleanly instead of throwing', () => {
   assert.equal(exitCodeIsError(), true, 'a caller must see this as a failure, not a success')
 })
 
-test('timeout: a hung binary is treated as a loud failure (non-zero exit, stderr written)', () => {
+test('timeout: a hung binary is reported as possibly saved, never as failed (non-zero exit)', () => {
   // Stub sleeps 2s; override timeout to 100ms via env seam → spawnSync ETIMEDOUT
   const sleepStub = join(tmpDir, 'ai-workflow-app')
   writeFileSync(sleepStub, '#!/usr/bin/env bash\nsleep 2\n')
@@ -246,9 +246,96 @@ test('timeout: a hung binary is treated as a loud failure (non-zero exit, stderr
     runHeartbeat()
   })
 
-  assert.ok(stderrOut.length > 0, 'stderr written on timeout')
-  assert.ok(stderrOut.includes('failed'), 'stderr mentions failure')
+  assert.equal(
+    stderrOut,
+    `dashboard: ai-workflow-app session heartbeat --id ${process.env.CLAUDE_CODE_SESSION_ID} could not confirm the result ` +
+      `(spawnSync ${sleepStub} ETIMEDOUT). If it was a change, it may have been saved: check the board ` +
+      'before you run it again, and do not post the same item by hand.\n'
+  )
   assert.equal(exitCodeIsError(), true, 'non-zero exit code requested on timeout')
+})
+
+test('a write the board app says may still land is reported as possibly saved, never as failed', () => {
+  const appMessages = [
+    "MultiPaaS hasn't finished the change yet (createItem). It may still land, so check before trying again.",
+    'MultiPaaS gave no usable answer (createItem). It may still land, so check before trying again.',
+    'MultiPaaS no longer shows the change (createItem). It may still land, so check before trying again.',
+  ]
+
+  for (const message of appMessages) {
+    setRequestedExitCode(0)
+    process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 1, message)
+
+    const stderrOut = captureStderr(() => {
+      runHeartbeat()
+    })
+
+    assert.equal(
+      stderrOut,
+      `dashboard: ai-workflow-app session heartbeat --id ${process.env.CLAUDE_CODE_SESSION_ID} could not confirm the result ` +
+        `(${message}). If it was a change, it may have been saved: check the board before you run it ` +
+        'again, and do not post the same item by hand.\n'
+    )
+    assert.equal(exitCodeIsError(), true, 'the exit is still non-zero')
+  }
+})
+
+test('DASHBOARD_INVOKE_TIMEOUT_MS accepts only digits, and any other value gives the default', () => {
+  const slow = join(tmpDir, 'slow-app')
+  writeFileSync(slow, '#!/usr/bin/env bash\nsleep 0.5\n')
+  chmodSync(slow, 0o755)
+  const defaulted = ['300.5', '75s', '1e5']
+
+  process.env.AI_WORKFLOW_APP_BIN = slow
+  process.env.DASHBOARD_INVOKE_TIMEOUT_MS = '300'
+  assert.match(
+    captureStderr(() => {
+      runHeartbeat()
+    }),
+    /could not confirm the result/,
+    '300 gives a 300 ms limit'
+  )
+
+  for (const value of defaulted) {
+    process.env.DASHBOARD_INVOKE_TIMEOUT_MS = value
+    const stderrOut = captureStderr(() => {
+      runHeartbeat()
+    })
+    assert.equal(
+      stderrOut,
+      '',
+      `${JSON.stringify(value)} gives the default and a call that exits 0 is a success`
+    )
+  }
+})
+
+test('a binary that exits 1 is still reported as failed', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 1, 'boom')
+
+  const stderrOut = captureStderr(() => {
+    runHeartbeat()
+  })
+
+  assert.equal(
+    stderrOut,
+    `dashboard: ai-workflow-app session heartbeat --id ${process.env.CLAUDE_CODE_SESSION_ID} failed: boom\n`
+  )
+  assert.equal(exitCodeIsError(), true)
+})
+
+test('timeout: with no override, a board call that takes 6 s is a success', () => {
+  const slowStub = join(tmpDir, 'ai-workflow-app')
+  writeFileSync(slowStub, '#!/usr/bin/env bash\nsleep 6\n')
+  chmodSync(slowStub, 0o755)
+  process.env.AI_WORKFLOW_APP_BIN = slowStub
+  delete process.env.DASHBOARD_INVOKE_TIMEOUT_MS
+
+  const stderrOut = captureStderr(() => {
+    runHeartbeat()
+  })
+
+  assert.equal(stderrOut, '')
+  assert.equal(exitCodeIsError(), false)
 })
 
 // Heartbeat / end / link add pass expected argv

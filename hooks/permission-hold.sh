@@ -21,6 +21,8 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# A hook has a time budget of its own, so its board calls get 5 s rather than the CLI's default.
+export DASHBOARD_INVOKE_TIMEOUT_MS=5000
 DASHBOARD="${PLUGIN_ROOT}/bin/dashboard"
 INPUT=$(cat)
 
@@ -231,6 +233,10 @@ if [[ -n "$AGENT_ID" && -r "${SCRIPT_DIR}/lib/actor.sh" ]] && source "${SCRIPT_D
     ASKER="**${TOOL_NAME}** from teammate **${ACTOR_NAME}**"
   fi
 fi
+if [[ -n "$AGENT_ID" && "$ASKER" == "**${TOOL_NAME}**" ]]; then
+  ASKER="**${TOOL_NAME}** from sub-agent **${AGENT_ID}**"
+fi
+request_id="$(date +%s)-$$-${RANDOM}"
 PROMPT=$(printf '%s\n' \
   "${ASKER} is waiting for permission in a terminal session." \
   "" \
@@ -238,7 +244,9 @@ PROMPT=$(printf '%s\n' \
   "${PROMPT_DETAIL}" \
   "$FENCE" \
   "" \
-  "Approve to run it, reject to deny it. You can also answer in the terminal — whichever lands first wins.")
+  "Approve to run it, reject to deny it. You can also answer in the terminal — whichever lands first wins." \
+  "" \
+  "Request id: ${request_id}")
 
 # No mode at or above ~/.claude: that tree is shared with the rest of Claude Code and this hook
 # does not own it. 0700 from workflow-state down, force-set on every call — `-m` only applies to a

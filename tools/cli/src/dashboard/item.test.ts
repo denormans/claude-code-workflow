@@ -3590,6 +3590,113 @@ test('flush-deferred: a failing board call reports the error and leaves the queu
   )
 })
 
+test('flush-deferred: a post that returns no id says to run the same flush again, and the second flush records the id', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  deferQuestion(sessionId, 'Should the retry live in the client or the caller?')
+  process.env.AI_WORKFLOW_APP_BIN = writeStub(tmpDir, 0, '{"ok":true}')
+
+  const stderrOut = captureStderr(() => {
+    captureStdout(() => runItemFlushDeferred({ session: sessionId }))
+  })
+
+  assert.match(stderrOut, /Run the same flush again, with the same --context/)
+  assert.doesNotMatch(stderrOut, /drop-deferred/)
+  assert.equal(loadState(sessionId)?.deferredQuestions?.length, 1, 'the entry stays queued')
+
+  process.env.AI_WORKFLOW_APP_BIN = writeCountingStub(
+    tmpDir,
+    boardRow(sessionId, 0, { question: 0, approval: 0, comment: 0 })
+  )
+  setRequestedExitCode(0)
+  const stdoutOut = captureStdoutAssertingSuccess(() =>
+    runItemFlushDeferred({ session: sessionId })
+  )
+
+  assert.equal(stdoutOut.trim(), JSON.stringify({ itemIds: ['item-1'], flushed: 1 }))
+  assert.deepEqual(loadState(sessionId)?.openItemIds, ['item-1'])
+  assert.deepEqual(loadState(sessionId)?.deferredQuestions, [], 'the queue is now empty')
+})
+
+// A board call that outlasts its limit may have reached the board: stderr says so, never says it
+// failed, and never tells the agent to retry.
+const underHungBoard = <T>(fn: () => T): T => {
+  const hungDir = mkdtempSync(join(tmpDir, 'hung-stub-'))
+  const hung = join(hungDir, 'ai-workflow-app')
+  writeFileSync(hung, '#!/usr/bin/env bash\nsleep 5\n')
+  chmodSync(hung, 0o755)
+  const callerBin = process.env.AI_WORKFLOW_APP_BIN
+  const callerTimeout = process.env.DASHBOARD_INVOKE_TIMEOUT_MS
+  process.env.AI_WORKFLOW_APP_BIN = hung
+  process.env.DASHBOARD_INVOKE_TIMEOUT_MS = '300'
+  try {
+    return fn()
+  } finally {
+    process.env.AI_WORKFLOW_APP_BIN = callerBin
+    if (callerTimeout === undefined) {
+      delete process.env.DASHBOARD_INVOKE_TIMEOUT_MS
+    } else {
+      process.env.DASHBOARD_INVOKE_TIMEOUT_MS = callerTimeout
+    }
+  }
+}
+
+const assertMaySayItWasSaved = (stderrOut: string): void => {
+  assert.match(stderrOut, /could not confirm the result .*it may have been saved/s)
+  assert.doesNotMatch(stderrOut, /failed|Retry/)
+}
+
+test('item add: a board call that times out is reported as possibly saved, never as failed', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+
+  const stderrOut = underHungBoard(() =>
+    captureStderr(() => {
+      captureStdout(() => runItemAdd('question', 'What should we build?', questionDecl))
+    })
+  )
+
+  assertMaySayItWasSaved(stderrOut)
+  assert.equal(exitCodeIsError(), true)
+})
+
+test('flush-deferred: a post that times out is reported as possibly saved, and its entry stays queued', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+  deferQuestion(sessionId, 'Should the retry live in the client or the caller?')
+
+  const stderrOut = underHungBoard(() =>
+    captureStderr(() => {
+      captureStdout(() => runItemFlushDeferred({ session: sessionId }))
+    })
+  )
+
+  assertMaySayItWasSaved(stderrOut)
+  assert.equal(exitCodeIsError(), true)
+  assert.equal(loadState(sessionId)?.deferredQuestions?.length, 1, 'the entry stays queued')
+})
+
+test('consume --all: calls that time out are reported as possibly saved and not confirmed, never as failed', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  seedOwnedItem(sessionId, ['item-own', 'item-slow'])
+
+  const stderrOut = underHungBoard(() => captureStderr(() => runItemConsume(undefined, true)))
+
+  assertMaySayItWasSaved(stderrOut)
+  assert.match(stderrOut, /consume --all did not finish: 1 item\(s\) not confirmed: item-slow\n/)
+  assert.equal(exitCodeIsError(), true)
+})
+
+test('consume by id alone: a call that times out is reported as possibly saved, never as failed', () => {
+  const sessionId = process.env.CLAUDE_CODE_SESSION_ID!
+  registerRootNode(sessionId)
+
+  const stderrOut = underHungBoard(() => captureStderr(() => runItemConsume('item-c-1', false)))
+
+  assertMaySayItWasSaved(stderrOut)
+  assert.equal(exitCodeIsError(), true)
+})
+
 // itemId is matched against the session's EXISTING openItemIds before being pushed — reachable
 // whenever the board reuses an id the local ledger already holds. Without the check, a re-flush
 // racing an in-flight consume could double the id into the array.
@@ -6156,7 +6263,7 @@ test('runItemConsume --all with an owned item: a failed call is reported, the lo
     stderrOut,
     `dashboard: ai-workflow-app consume --session ${sessionId} --item item-bad failed: board unreachable\n` +
       OWNED_CONSUME_NOTE +
-      'dashboard: consume --all did not finish: 1 item(s) failed: item-bad\n' +
+      'dashboard: consume --all did not finish: 1 item(s) not confirmed: item-bad\n' +
       COMMENTS_NOTE
   )
   assert.equal(exitCodeIsError(), true)
@@ -6216,7 +6323,7 @@ test('runItemWithdraw --all with an owned item: a released item is left as --all
     stderrOut,
     'dashboard: ai-workflow-app item withdraw --item item-bad failed: board unreachable\n' +
       'dashboard: withdraw --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item withdraw --item "<id>"`\n' +
-      'dashboard: withdraw --all did not finish: 1 item(s) failed: item-bad\n'
+      'dashboard: withdraw --all did not finish: 1 item(s) not confirmed: item-bad\n'
   )
   assert.equal(exitCodeIsError(), true)
 })
@@ -6280,7 +6387,7 @@ test('runItemWithdraw --all with an owned item: a backend that disappears mid-lo
     stderrOut,
     BACKEND_GONE_NOTE +
       'dashboard: withdraw --all skipped 1 item(s) posted by another agent: item-own — that agent acts on its own with `dashboard item withdraw --item "<id>"`\n' +
-      'dashboard: withdraw --all did not finish: 1 item(s) failed: item-b\n'
+      'dashboard: withdraw --all did not finish: 1 item(s) not confirmed: item-b\n'
   )
   assert.equal(exitCodeIsError(), true)
 })
@@ -6298,7 +6405,7 @@ test('runItemConsume --all with an owned item: a backend that disappears mid-loo
     stderrOut,
     BACKEND_GONE_NOTE +
       OWNED_CONSUME_NOTE +
-      'dashboard: consume --all did not finish: 1 item(s) failed: item-b\n' +
+      'dashboard: consume --all did not finish: 1 item(s) not confirmed: item-b\n' +
       COMMENTS_NOTE
   )
   assert.equal(exitCodeIsError(), true)
@@ -6915,7 +7022,7 @@ test('flush-deferred names the failed entry, its references and a recovery that 
       '\n' +
       '> **Recommend:** Ship it · **Stalls:** none · **Yours because:** scope\n' +
       '> *Deferred at impl.* failed: Referenced item not found: comment-7\n' +
-      'dashboard: the post for q1 failed; it carries --related comment-7. It stays queued, and so does every entry after it.\n' +
+      'dashboard: the post for q1 did not complete; it carries --related comment-7. It stays queued, and so does every entry after it.\n' +
       'If the failure is a refused reference, keep the question: read it with `dashboard item list-deferred`, run `dashboard item drop-deferred --id "q1" --reason "re-queued with corrected references"`, then re-queue it with `dashboard item add --defer` and the corrected --answers/--replaces/--related.\n'
   )
   assert.deepEqual(

@@ -1,4 +1,4 @@
-import { invokeDashboardRaw } from './invoke.ts'
+import { invokeDashboardRaw, type InvocationOutcome } from './invoke.ts'
 import { setRequestedExitCode } from '../runtime-exit-code.ts'
 
 // Read one board item's prompt back by id — pull-only recovery for an agent whose context was
@@ -14,7 +14,7 @@ export const runItemShow = (item: string): void => {
   const invocation = invokeDashboardRaw(['item', 'show', '--item', item])
   if (invocation === null) return
   if (invocation.status !== 0) {
-    reportFailure(item, invocation.detail)
+    reportFailure(item, invocation)
     setRequestedExitCode(invocation.status ?? 1)
     return
   }
@@ -70,7 +70,14 @@ const parseShownItem = (out: string): ShownItem | null => {
 const formatShownItem = (item: ShownItem): string =>
   `[dashboard] item ${item.id} ${item.type}/${item.state}\n${item.prompt ?? 'no prompt recorded'}`
 
-const reportFailure = (item: string, detail: string): void => {
+const reportFailure = (item: string, { detail, isUnconfirmed }: InvocationOutcome): void => {
+  if (isUnconfirmed) {
+    process.stderr.write(
+      `dashboard: ai-workflow-app item show --item ${item} could not confirm the result (${detail}). ` +
+        'It only reads, so run it again.\n'
+    )
+    return
+  }
   process.stderr.write(`dashboard: ai-workflow-app item show --item ${item} failed: ${detail}\n`)
   if (!detail.includes('No command registered')) return
   process.stderr.write(
