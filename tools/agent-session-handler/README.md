@@ -125,6 +125,39 @@ Each link names a new session id, and Claude Code refuses to start a session wit
 already in use, so a link opened twice starts one session. The second tab shows Claude Code's
 "already in use" error.
 
+### Claim links (MultiPaaS)
+
+On the MultiPaaS backend the board opens a link with no signature and no prompt in it:
+
+```
+agent-session://launch?tenant=<appTenantId>&launch=<launchId>
+```
+
+A `launch` link with `tenant` and `launch` and no `session` is a claim link. The handler runs
+`ai-workflow-app launch claim --tenant <appTenantId> --launch <launchId>`, which claims the launch once
+and returns the directory, title and prompt. The handler then starts the session in a new iTerm2 tab with
+no dialog, since the claim authorized it. The returned values pass the same checks as a signed link's.
+
+The app is the first line of `~/.config/agent-session/app-command`, or `~/.local/bin/ai-workflow-app`
+when that file is missing or blank. The app runs with the applet's minimal `PATH` plus `~/.local/bin`,
+`~/.volta/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. If `node` lives elsewhere (nvm, for example), put
+a wrapper script that sets `PATH` and runs the app in `app-command` instead. The handler waits up to 150 seconds for the app.
+
+The claim is refused, with a dialog and nothing started, when:
+
+- the app is not found or not executable;
+- this computer isn't signed in to that account, or the launch isn't found;
+- the session's folder isn't on this computer;
+- the session's folder belongs to another account this computer is signed in to;
+- the launch has already been opened, which includes a second click on the same link.
+
+A claim is used up as soon as it succeeds. If the new tab then fails to open (iTerm2 is not installed, or
+Automation access was denied), a second click on the link is refused as already opened. The board
+recovers it: with no agent registered after 5 minutes, the session reads as not started and offers
+**Back to draft**, which makes it an editable draft to Start again.
+
+Signed links, and the dialog for links the board did not sign, still work for the local backend.
+
 ### Launch command
 
 The handler types a launch command into the new tab. The default is:

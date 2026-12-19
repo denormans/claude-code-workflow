@@ -2,6 +2,8 @@ import { existsSync } from 'node:fs'
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process'
 import { homedir } from 'node:os'
 import { setRequestedExitCode } from '../runtime-exit-code.ts'
+import { resolveStartDirectory } from './return-link.ts'
+import { tryResolveRawSessionId } from './session-id.ts'
 
 // Every spawn below pins an explicit cwd rather than inheriting the caller's (FLOW-233): a
 // long-lived process can be launched from a worktree that is later removed out from under it,
@@ -93,7 +95,12 @@ export const invokeDashboardBin = (
   opts?: { quiet?: boolean; timeoutMs?: number }
 ): string | null => {
   const timeout = opts?.timeoutMs ?? invokeTimeoutMs()
-  const result = spawnSync(bin, args, { encoding: 'utf8', timeout, cwd: homedir() })
+  const result = spawnSync(bin, args, {
+    encoding: 'utf8',
+    timeout,
+    cwd: homedir(),
+    env: childEnv(),
+  })
   if (result.status !== 0) {
     process.stderr.write(invocationReport(args, outcomeOf(result)))
     if (!opts?.quiet) setRequestedExitCode(result.status ?? 1)
@@ -155,10 +162,33 @@ export const invokeDashboardRaw = (args: string[]): DashboardInvocation | null =
   const bin = resolveDashboardBin()
   if (!bin) return null
   const timeout = invokeTimeoutMs()
-  const result = spawnSync(bin, args, { encoding: 'utf8', timeout, cwd: homedir() })
+  const result = spawnSync(bin, args, {
+    encoding: 'utf8',
+    timeout,
+    cwd: homedir(),
+    env: childEnv(),
+  })
   return {
     stdout: result.stdout ?? '',
     status: result.status,
     ...outcomeOf(result),
+  }
+}
+
+const childEnv = (): NodeJS.ProcessEnv => {
+  const directory = commandDirectory()
+  return directory === undefined
+    ? process.env
+    : { ...process.env, AI_WORKFLOW_APP_DIRECTORY: directory }
+}
+
+// The session's start directory, else the current one with no session; undefined when neither can be read, such as
+// when the current directory was removed (FLOW-233), and then the variable is left as the environment has it.
+const commandDirectory = (): string | undefined => {
+  try {
+    const rawId = tryResolveRawSessionId()
+    return rawId === null ? process.cwd() : resolveStartDirectory(rawId)
+  } catch {
+    return undefined
   }
 }

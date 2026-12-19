@@ -2,7 +2,8 @@
 # Test script for tools/agent-session-handler
 # Part 1 drives find-live-session.py against a temporary sessions dir (needs python3).
 # Part 2 compiles handler.applescript, loads it as a script and drives parseAgentURL, the part of the
-# applet that needs no iTerm2 or GUI (needs osascript). Each part skips cleanly when its tool is absent.
+# applet that needs no iTerm2 or GUI (needs osascript). Part 3 drives launch-link.py claim against a stub app.
+# Each part skips cleanly when its tool is absent.
 # HANDLER_SCRIPT overrides the AppleScript source.
 
 set -uo pipefail
@@ -411,11 +412,11 @@ if command -v osascript >/dev/null 2>&1 && command -v osacompile >/dev/null 2>&1
       -e "tell handlerScript to parseAgentURL(\"$1\")"
   }
 
-  expect_line "full URL with a percent-encoded cwd containing a space" "hostName:iterm, itermId:AB-12, claudeId:c1, launchDir:/a b/c, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:" parse 'agent-session://iterm/AB-12?claude=c1&cwd=%2Fa%20b%2Fc'
+  expect_line "full URL with a percent-encoded cwd containing a space" "hostName:iterm, itermId:AB-12, claudeId:c1, launchDir:/a b/c, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:" parse 'agent-session://iterm/AB-12?claude=c1&cwd=%2Fa%20b%2Fc'
 
-  expect_line "unknown host is returned as-is for the caller to refuse" "hostName:other, itermId:x, claudeId:, launchDir:, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:" parse 'agent-session://other/x'
+  expect_line "unknown host is returned as-is for the caller to refuse" "hostName:other, itermId:x, claudeId:, launchDir:, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:" parse 'agent-session://other/x'
 
-  expect_line "URL missing the claude param leaves claudeId empty" "hostName:iterm, itermId:AB-12, claudeId:, launchDir:/d, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:" parse 'agent-session://iterm/AB-12?cwd=%2Fd'
+  expect_line "URL missing the claude param leaves claudeId empty" "hostName:iterm, itermId:AB-12, claudeId:, launchDir:/d, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:" parse 'agent-session://iterm/AB-12?cwd=%2Fd'
 
   build() {
     osascript -e "set handlerScript to load script POSIX file \"$TMP_ROOT/handler.scpt\"" \
@@ -494,8 +495,8 @@ if command -v osascript >/dev/null 2>&1 && command -v osacompile >/dev/null 2>&1
   expect_line "a launch link takes the launch path" "launch" in_handler 'linkPath(parseAgentURL("agent-session://launch?session=x"))'
   expect_line "an iterm link takes the resume path" "resume" in_handler 'linkPath(parseAgentURL("agent-session://iterm/AB-12?claude=c1&cwd=%2Fd"))'
   expect_line "a link with an unknown host takes the resume path, where it is refused" "resume" in_handler 'linkPath(parseAgentURL("agent-session://other/x"))'
-  expect_line "a launch link's fields are decoded, a plus as a space and %2B as a plus" "hostName:launch, itermId:, claudeId:, launchDir:/a b, sessionId:S1, expiry:123, launchTitle:T x, launchPrompt:p+q, signature:ab" in_handler 'parseAgentURL("agent-session://launch?session=S1&exp=123&cwd=%2Fa%20b&title=T+x&prompt=p%2Bq&sig=ab")'
-  expect_line "a launch link without a title decodes it as empty" "hostName:launch, itermId:, claudeId:, launchDir:, sessionId:S1, expiry:, launchTitle:, launchPrompt:hi, signature:" in_handler 'parseAgentURL("agent-session://launch?session=S1&prompt=hi")'
+  expect_line "a launch link's fields are decoded, a plus as a space and %2B as a plus" "hostName:launch, itermId:, claudeId:, launchDir:/a b, sessionId:S1, expiry:123, launchTitle:T x, launchPrompt:p+q, signature:ab, tenantId:, launchId:" in_handler 'parseAgentURL("agent-session://launch?session=S1&exp=123&cwd=%2Fa%20b&title=T+x&prompt=p%2Bq&sig=ab")'
+  expect_line "a launch link without a title decodes it as empty" "hostName:launch, itermId:, claudeId:, launchDir:, sessionId:S1, expiry:, launchTitle:, launchPrompt:hi, signature:, tenantId:, launchId:" in_handler 'parseAgentURL("agent-session://launch?session=S1&prompt=hi")'
   expect_line "a decoded multi-line prompt keeps every line feed, the last one included" $'a\nb\n' in_handler 'launchPrompt of parseAgentURL("agent-session://launch?prompt=a%0Ab%0A")'
 
   SIGNED_URL="$(launch_url "$LAUNCH_SESSION" "$FRESH_EXP" "$TMP_ROOT" "My title" "$MULTILINE_PROMPT" "$GOOD_SIG")"
@@ -524,6 +525,12 @@ if command -v osascript >/dev/null 2>&1 && command -v osacompile >/dev/null 2>&1
   expect_line "an unsigned prompt of exactly 2000 characters asks first" "confirm" in_handler "launchGate(\"unsigned\", \"$P2000\")"
   expect_line "an unsigned prompt over 2000 characters is refused" "refuse" in_handler "launchGate(\"unsigned\", \"${P2000}x\")"
 
+  CLAIM_URL="agent-session://launch?tenant=T%201&launch=L2"
+  expect_line "a claim link yields its tenant and launch ids and an empty signature" "hostName:launch, tenantId:T 1, launchId:L2, signature:" in_handler "(\"hostName:\" & hostName of parseAgentURL(\"$CLAIM_URL\") & \", tenantId:\" & tenantId of parseAgentURL(\"$CLAIM_URL\") & \", launchId:\" & launchId of parseAgentURL(\"$CLAIM_URL\") & \", signature:\" & signature of parseAgentURL(\"$CLAIM_URL\"))"
+  expect_line "a link with a tenant and a launch id and no session takes the claim path" "claim" in_handler "launchKind(parseAgentURL(\"$CLAIM_URL\"))"
+  expect_line "a signed link takes the signed path" "signed" in_handler "launchKind(parseAgentURL(\"$SIGNED_URL\"))"
+  expect_line "a link with a session and a tenant takes the signed path" "signed" in_handler 'launchKind(parseAgentURL("agent-session://launch?session=S1&tenant=t&launch=l&prompt=hi"))'
+
   HANDLER_RUN_DIR="$TMP_ROOT/handler run"
   mkdir -p "$HANDLER_RUN_DIR"
   printf 'cd {cwd} && printf %%s {prompt} > got\n' > "$TEMPLATE_DIR/launch-command"
@@ -538,6 +545,66 @@ if command -v osascript >/dev/null 2>&1 && command -v osacompile >/dev/null 2>&1
   expect_line "a resume link with an unknown host is still refused" "unknown host" check_url "agent-session://other/$GOOD_ITERM"
 else
   echo "SKIP: osascript/osacompile not available (handler.applescript)"
+fi
+
+# --- Part 3: launch-link.py claim ---------------------------------------------
+if command -v python3 >/dev/null 2>&1; then
+  CLAIM_DIR="$TMP_ROOT/claim"
+  CLAIM_TMP="$CLAIM_DIR/tmp"
+  CLAIM_WORK="$CLAIM_DIR/work dir"
+  mkdir -p "$CLAIM_TMP" "$CLAIM_WORK"
+  CLAIM_SESSION="0a1b2c3d-1111-4222-8333-444455556666"
+  CLAIM_PYTHON=/usr/bin/python3
+  [ -x "$CLAIM_PYTHON" ] || CLAIM_PYTHON="$(command -v python3)"
+
+  # A config dir whose app-command names a stub app that runs "$2" as its body.
+  claim_config() {
+    local name="$1" body="$2"
+    mkdir -p "$CLAIM_DIR/$name"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" > "%s/%s.args"\n%s\n' "$CLAIM_DIR" "$name" "$body" > "$CLAIM_DIR/$name/app"
+    chmod +x "$CLAIM_DIR/$name/app"
+    printf '%s\n' "$CLAIM_DIR/$name/app" > "$CLAIM_DIR/$name/app-command"
+  }
+  claim_run() {
+    AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/$1" TMPDIR="$CLAIM_TMP" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" claim T1 L1
+  }
+
+  claim_config ok "printf '{\"claudeSessionId\":\"$CLAIM_SESSION\",\"directory\":\"$CLAIM_WORK\",\"title\":\"My title\",\"prompt\":\"line one\\\\nline two\"}\\n'"
+  capture claim_run ok
+  check "claim success exits 0" "0" "$CAP_RC"
+  printf '%s\n%s\n%s\n' "$CLAIM_SESSION" "$CLAIM_WORK" "My title" > "$CAP_EXP"
+  head -n 3 "$CAP_OUT" | cmp -s - "$CAP_EXP"
+  check "claim success prints the session id, directory and title" "0" "$?"
+  check "claim success prints four lines" "4" "$(wc -l < "$CAP_OUT" | tr -d ' ')"
+  printf 'line one\nline two' > "$CAP_EXP"
+  cmp -s "$(sed -n 4p "$CAP_OUT")" "$CAP_EXP"
+  check "claim success writes the prompt to the printed file" "0" "$?"
+  check "claim runs the app with the tenant and launch" "launch claim --tenant T1 --launch L1" "$(cat "$CLAIM_DIR/ok.args")"
+
+  # claim runs the app under the applet's minimal PATH with the extra install directories appended.
+  claim_config needsnode "claim-fixture-node"
+  mkdir -p "$CLAIM_DIR/fakehome/.local/bin"
+  printf '#!/bin/bash\nprintf "{\\"claudeSessionId\\":\\"%s\\",\\"directory\\":\\"%s\\",\\"title\\":\\"t\\",\\"prompt\\":\\"p\\"}\\n"\n' "$CLAIM_SESSION" "$CLAIM_WORK" > "$CLAIM_DIR/fakehome/.local/bin/claim-fixture-node"
+  chmod +x "$CLAIM_DIR/fakehome/.local/bin/claim-fixture-node"
+  capture env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$CLAIM_DIR/fakehome" AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/needsnode" TMPDIR="$CLAIM_TMP" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" claim T1 L1
+  check "claim finds node for the app under the applet's minimal PATH: exits 0" "0" "$CAP_RC"
+  check "claim finds node for the app under the applet's minimal PATH: session id" "$CLAIM_SESSION" "$(head -n 1 "$CAP_OUT")"
+
+  claim_config fail "echo 'this launch has already been opened' >&2; exit 1"
+  expect_failure "claim reports the app's reason when the app fails" 1 "this launch has already been opened" claim_run fail
+
+  mkdir -p "$CLAIM_DIR/missing"
+  printf '%s\n' "$CLAIM_DIR/missing/no-such-app" > "$CLAIM_DIR/missing/app-command"
+  expect_failure "claim reports a missing app by its path" 1 "ai-workflow-app not found at $CLAIM_DIR/missing/no-such-app" claim_run missing
+
+  claim_config relative "printf '{\"claudeSessionId\":\"$CLAIM_SESSION\",\"directory\":\"rel/dir\",\"title\":\"t\",\"prompt\":\"p\"}\\n'"
+  expect_failure "claim refuses a relative directory" 1 "the directory is not an existing absolute path" claim_run relative
+
+  claim_config newline "printf '{\"claudeSessionId\":\"$CLAIM_SESSION\",\"directory\":\"$CLAIM_WORK\",\"title\":\"a\\\\nb\",\"prompt\":\"p\"}\\n'"
+  expect_failure "claim refuses a newline in the title" 1 "the title contains a control character" claim_run newline
+
+  claim_config notjson "echo not json"
+  expect_failure "claim refuses an answer that is not JSON" 1 "ai-workflow-app's answer is not valid JSON" claim_run notjson
 fi
 
 echo ""

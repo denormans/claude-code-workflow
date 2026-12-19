@@ -1,8 +1,10 @@
 import hashlib
 import hmac
+import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,6 +18,9 @@ import time
 #       writes the prompt to a new private file and prints its path
 #   launch-link.py build-command <session> <cwd> <title> <prompt file>
 #       prints the command to type, from ~/.config/agent-session/launch-command or the default
+#   launch-link.py claim <tenant> <launch>
+#       runs `ai-workflow-app launch claim`, validates what it returns, writes the prompt file and prints
+#       the session id, directory, title and prompt file path, one per line; exits 1 with the reason otherwise
 # AGENT_SESSION_CONFIG_DIR overrides ~/.config/agent-session, for tests.
 
 UUID = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
@@ -62,6 +67,8 @@ SIGNATURE_CONTEXT = "agent-session-launch-v1"
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_TITLE_CHARS = 200
 MAX_FRESH_SECONDS = 150
+CLAIM_TIMEOUT_SECONDS = 150
+DEFAULT_APP = os.path.join(os.path.expanduser("~"), ".local", "bin", "ai-workflow-app")
 PROMPT_FILE_MAX_AGE_SECONDS = 24 * 60 * 60
 DEFAULT_TEMPLATE = (
     "cd {cwd} && AGENT_SESSION_LAUNCH={session} AGENT_SESSION_TITLE={title} "
@@ -75,12 +82,13 @@ def main() -> None:
         "verify": (verify, 6),
         "write-prompt": (write_prompt, 1),
         "build-command": (build_command, 4),
+        "claim": (claim, 2),
     }
 
     name = sys.argv[1] if len(sys.argv) > 1 else ""
     args = sys.argv[2:]
     if name not in subcommands or len(args) != subcommands[name][1]:
-        raise SystemExit("usage: launch-link.py validate|verify|write-prompt|build-command <values>")
+        raise SystemExit("usage: launch-link.py validate|verify|write-prompt|build-command|claim <values>")
 
     result = subcommands[name][0](*args)
     if result:
@@ -173,6 +181,49 @@ def build_command(session: str, cwd: str, title: str, prompt_file: str) -> str:
     return PLACEHOLDER.sub(lambda match: values[match.group(1)], read_template())
 
 
+def claim(tenant: str, launch: str) -> str:
+    app = app_path()
+    if not (os.path.isfile(app) and os.access(app, os.X_OK)):
+        raise SystemExit(f"ai-workflow-app not found at {app}")
+
+    try:
+        done = subprocess.run(
+            [app, "launch", "claim", "--tenant", tenant, "--launch", launch],
+            capture_output=True,
+            env=app_environment(),
+            timeout=CLAIM_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"ai-workflow-app did not answer within {CLAIM_TIMEOUT_SECONDS} seconds")
+    except OSError as error:
+        raise SystemExit(f"ai-workflow-app could not run: {error}")
+
+    if done.returncode != 0:
+        reason = done.stderr.decode("utf-8", "replace").strip()
+        raise SystemExit(reason or f"ai-workflow-app exited with status {done.returncode}")
+
+    session, cwd, title, prompt = claimed_values(done.stdout)
+    refusal = validate(session, cwd, title, prompt)
+    if refusal:
+        raise SystemExit(refusal)
+
+    return "\n".join((session, cwd, title, write_prompt(prompt)))
+
+
+# The four strings of the app's one-line JSON answer, or exits with why the answer is unusable.
+def claimed_values(output: bytes):
+    try:
+        answer = json.loads(output.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise SystemExit("ai-workflow-app's answer is not valid JSON")
+
+    keys = ("claudeSessionId", "directory", "title", "prompt")
+    if not isinstance(answer, dict) or not all(isinstance(answer.get(key), str) for key in keys):
+        raise SystemExit("ai-workflow-app's answer is missing the session id, directory, title or prompt")
+
+    return tuple(answer[key] for key in keys)
+
+
 def invisible_character(value: str, allow_text_invisibles: bool) -> str:
     for character in value:
         if allow_text_invisibles and character in TEXT_ALLOWED_INVISIBLES:
@@ -225,6 +276,31 @@ def read_template() -> str:
     except (OSError, UnicodeDecodeError):
         return DEFAULT_TEMPLATE
     return first_line if first_line.strip() else DEFAULT_TEMPLATE
+
+
+# The applet's shell runs with PATH=/usr/bin:/bin:/usr/sbin:/sbin, which has no node for the app's launcher script.
+# The usual install locations are appended, so a PATH the caller did set still comes first.
+def app_environment() -> dict:
+    home = os.path.expanduser("~")
+    extra = [
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".volta", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    environment = dict(os.environ)
+    environment["PATH"] = os.pathsep.join([p for p in [environment.get("PATH", "")] + extra if p])
+    return environment
+
+
+# The first line of the app-command file, or the default install path when the file is missing or blank.
+def app_path() -> str:
+    try:
+        with open(os.path.join(config_dir(), "app-command"), encoding="utf-8") as command_file:
+            first_line = command_file.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return DEFAULT_APP
+    return first_line or DEFAULT_APP
 
 
 def config_dir() -> str:

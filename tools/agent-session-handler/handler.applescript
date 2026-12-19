@@ -2,7 +2,8 @@
 -- matches; if it is gone, open a new iTerm2 tab in the launch dir and resume the Claude session.
 -- Host `launch`: start a new Claude Code session in a new iTerm2 tab, straight away when the board signed
 -- the link, otherwise only after a dialog that shows its directory, title and prompt; an unsigned prompt too long
--- for the dialog is refused.
+-- for the dialog is refused. A launch link with a tenant and a launch id and no session is claimed through
+-- ai-workflow-app instead, and starts straight away.
 
 property UNSIGNED_PROMPT_LIMIT : 2000
 
@@ -10,7 +11,11 @@ on open location theURL
 	try
 		set urlInfo to my parseAgentURL(theURL)
 		if my linkPath(urlInfo) is "launch" then
-			my openLaunchLink(urlInfo)
+			if my launchKind(urlInfo) is "claim" then
+				my openClaimLink(urlInfo)
+			else
+				my openLaunchLink(urlInfo)
+			end if
 			return
 		end if
 
@@ -31,6 +36,31 @@ on linkPath(urlInfo)
 	if hostName of urlInfo is "launch" then return "launch"
 	return "resume"
 end linkPath
+
+-- "claim" for a launch link with a tenant and a launch id and no session: the app claims the launch once and returns
+-- what to start. "signed" for every other launch link, which launchTrust then sorts into signed or unsigned.
+on launchKind(launchInfo)
+	if tenantId of launchInfo is not "" and launchId of launchInfo is not "" and sessionId of launchInfo is "" then return "claim"
+	return "signed"
+end launchKind
+
+-- Claims the launch through launch-link.py and starts it with no dialog, since the claim authorized it. The helper's
+-- four lines are the session id, directory, title and prompt file.
+on openClaimLink(launchInfo)
+	try
+		set claimOutput to do shell script (my launchHelperCommand("claim", {tenantId of launchInfo, launchId of launchInfo}))
+	on error errMsg
+		display dialog "Agent Session can't start this session (" & errMsg & ")." buttons {"OK"} default button 1
+		return
+	end try
+
+	set claimLines to paragraphs of claimOutput
+	set claimedSession to item 1 of claimLines
+	set claimedDir to item 2 of claimLines
+	set claimedTitle to item 3 of claimLines
+	set claimedPromptFile to item 4 of claimLines
+	my typeInNewItermTab(do shell script (my launchHelperCommand("build-command", {claimedSession, claimedDir, claimedTitle, claimedPromptFile})))
+end openClaimLink
 
 -- Refuses a malformed link outright; opens a link the board signed; asks before opening any other whose prompt fits the dialog, and refuses the rest.
 on openLaunchLink(launchInfo)
@@ -303,7 +333,7 @@ on parseAgentURL(theURL)
 	set pathSplit to my splitOnce(item 2 of schemeSplit, "?")
 	set queryText to item 2 of pathSplit
 	set hostSplit to my splitOnce(item 1 of pathSplit, "/")
-	return {hostName:item 1 of hostSplit, itermId:item 2 of hostSplit, claudeId:my queryParam(queryText, "claude"), launchDir:my queryParam(queryText, "cwd"), sessionId:my queryParam(queryText, "session"), expiry:my queryParam(queryText, "exp"), launchTitle:my queryParam(queryText, "title"), launchPrompt:my queryParam(queryText, "prompt"), signature:my queryParam(queryText, "sig")}
+	return {hostName:item 1 of hostSplit, itermId:item 2 of hostSplit, claudeId:my queryParam(queryText, "claude"), launchDir:my queryParam(queryText, "cwd"), sessionId:my queryParam(queryText, "session"), expiry:my queryParam(queryText, "exp"), launchTitle:my queryParam(queryText, "title"), launchPrompt:my queryParam(queryText, "prompt"), signature:my queryParam(queryText, "sig"), tenantId:my queryParam(queryText, "tenant"), launchId:my queryParam(queryText, "launch")}
 end parseAgentURL
 
 on splitOnce(theText, theDelim)
