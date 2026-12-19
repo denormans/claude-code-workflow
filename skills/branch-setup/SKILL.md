@@ -49,8 +49,8 @@ Scan the conversation for ticket patterns:
 **If ticket found:** Use it automatically when Jira is configured. With no Jira the match is not a ticket (`skills/workflow-guide/references/routing.md` §Cross-Phase Rule: No Jira, No Ticket): the branch is named from the slug alone (§7 "Without ticket").
 
 **If no ticket found:**
-- If running as part of the workflow chain (JTBD → Architecture → Team Dispatch), when Jira is configured, create a ticket automatically — that's what the workflow does. With no Jira, create none: the branch is named from the slug alone (§7 "Without ticket").
-- Otherwise, when Jira is configured, confirm with the user: "I'll create a Jira ticket for this, or is there an existing one?"
+- When Jira is configured, search the project's open tickets for one covering this work (`skills/workflow-guide/references/routing.md` §Cross-Phase Rule: Search Before Creating a Ticket) and handle a match the way that section says, where using a match, or creating beside a partial overlap, is a board question that waits for the answer. Only when it says to create, create a ticket — that's what the workflow does, so do not ask whether one exists.
+- With no Jira, create none: the branch is named from the slug alone (§7 "Without ticket").
 
 ### 3. Determine New vs Existing Work
 

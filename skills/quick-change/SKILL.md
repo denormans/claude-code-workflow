@@ -68,11 +68,11 @@ Understand what's being asked and the code it touches before writing anything:
 **Jira gate:** If Jira is `unconfigured`, continue with no ticket (`skills/workflow-guide/references/routing.md` §Cross-Phase Rule: No Jira, No Ticket): the check above runs and stops as written, and only the ticket bullets below and the `link add` in the dashboard block are skipped.
 
 - If the user referenced an existing ticket, use it.
-- Otherwise create one: check available issue types via `getJiraProjectIssueTypesMetadata`, prefer `Story` (or `Task` for non-feature chores), fall back to `Task` if the preferred type isn't available. Use `contentFormat: "markdown"`. Summary = concise title; description = brief problem statement (the doc link is added after review).
+- Otherwise search the project's open tickets first (`skills/workflow-guide/references/routing.md` §Cross-Phase Rule: Search Before Creating a Ticket) and use a match that section says to use, naming it, and every other match found, in the change summary, with the match's writes waiting for the summary's approval as that section says. Only when it says to create, create one: check available issue types via `getJiraProjectIssueTypesMetadata`, prefer `Story` (or `Task` for non-feature chores), fall back to `Task` if the preferred type isn't available. Use `contentFormat: "markdown"`. Summary = concise title; description = brief problem statement (the doc link is added after review).
 - Assign the ticket to the current user: resolve via `atlassianUserInfo` (`account_id`) and pass `assignee_account_id` to `createJiraIssue`. Never hardcode an account ID.
 - Jira project: check the conversation or CLAUDE.md for the project key; if not found, ask the user.
 
-**Dashboard (required when the board is present; silently no-ops only if the `dashboard` CLI is absent):** Once the ticket is created, re-enter this ticket's node with the real summary and add the ticket link:
+**Dashboard (required when the board is present; silently no-ops only if the `dashboard` CLI is absent):** Once the ticket exists, created or used, re-enter this ticket's node with the real summary and add the ticket link:
 ```bash
 TICKET_NODE_KEY="$(dashboard session key --ticket "<TICKET-ID>")" || exit 1
 TICKET_NODE=(--root); [ -n "$TICKET_NODE_KEY" ] && TICKET_NODE=(--key "$TICKET_NODE_KEY")
@@ -152,8 +152,6 @@ Keep the doc in **problem + approach** terms, not file-level detail. Exact file 
 
 Host in Notion, then notify — full protocol: `skills/workflow-guide/references/notification-protocol.md` (Change Summary row: `--kind prd`, `--label "Change Summary"`, suffix `1-change.md`).
 
-After the user validates the doc, when there is a ticket, update the Jira ticket: add a `[Change Summary](<notion-url>)` link at the top of the description (using `editJiraIssue` with `contentFormat: "markdown"`). If no Notion page was created, add nothing — the doc stays local.
-
 ### 5. Wait for approval
 
 Do NOT invoke Team Dispatch until the user has validated the change summary doc. Be ready to revise — re-save and re-sync after changes, exactly as PRDs, architecture docs, and bug summaries do.
@@ -166,7 +164,9 @@ Do NOT invoke Team Dispatch until the user has validated the change summary doc.
 
 Once the change summary doc is approved:
 
-First run `workflow-hooks run --moment change-summary.after --ticket "<TICKET-ID>"` from the launch directory (with no ticket, drop `--ticket`) and act on its exit code per `skills/workflow-guide/references/stage-hooks.md`; a blocking failure holds the handoff until it is answered.
+When there is a ticket, first re-read a used match and run its deferred writes (routing.md's "A `use` answered after a board wait is re-read first" and "Where the user sees the match first"; hand off only once "A doc names the ticket actually used" holds), then update the Jira ticket: add a `[Change Summary](<notion-url>)` link at the top of the description (using `editJiraIssue` with `contentFormat: "markdown"`), only if a Notion page was created — the doc stays local otherwise, and the re-read and writes run regardless.
+
+Then run `workflow-hooks run --moment change-summary.after --ticket "<TICKET-ID>"` from the launch directory (with no ticket, drop `--ticket`) and act on its exit code per `skills/workflow-guide/references/stage-hooks.md`; a blocking failure holds the handoff until it is answered.
 
 1. Invoke the **Team Dispatch** skill (`workflow:team-dispatch`). Pass it the Jira ticket ID (or, with no ticket, the branch name) and the change summary doc filename. Team Dispatch accepts a `-1-change.md` file as its design input, the same way it accepts `-2-arch.md` or `-1-bug.md`.
 2. Team Dispatch runs its normal chain: implementation plan, worktree, team, execution, senior review, draft PR, PR monitor, process improvement notes, team cleanup.
