@@ -3,37 +3,60 @@
 -- Host `launch`: start a new Claude Code session in a new iTerm2 tab, straight away when the board signed
 -- the link, otherwise only after a dialog that shows its directory, title and prompt; an unsigned prompt too long
 -- for the dialog is refused. A launch link with a tenant and a launch id and no session is claimed through
--- ai-workflow-app instead, and starts straight away.
+-- ai-workflow-app instead, and starts straight away. Such a claim link with unattended=1 comes from a phone start:
+-- it opens no dialog of its own, since nobody is at the Mac, and reports what went wrong to ai-workflow-app. Host `use-computer`
+-- makes this Mac the one that runs phone starts.
+-- AGENT_SESSION_TEST_LOG, for tests, appends every dialog and every typed command to that file instead of showing
+-- or typing it; AGENT_SESSION_TEST_TYPE_FAILURE then makes typing fail with that message.
 
 property UNSIGNED_PROMPT_LIMIT : 2000
 
+-- The exit status launch-link.py claim ends with when the launch may have been claimed but this Mac then failed to start it: no answer in time (the launch may not be claimed), an unusable answer, or a failure after the answer.
+property AFTER_CLAIM_EXIT : 3
+
 on open location theURL
 	try
-		set urlInfo to my parseAgentURL(theURL)
-		if my linkPath(urlInfo) is "launch" then
-			if my launchKind(urlInfo) is "claim" then
-				my openClaimLink(urlInfo)
-			else
-				my openLaunchLink(urlInfo)
-			end if
-			return
-		end if
-
-		set refusalReason to my checkAgentURL(urlInfo)
-		if refusalReason is not "" then
-			display dialog "Agent Session can't open this link (" & refusalReason & "):" & return & theURL buttons {"OK"} default button 1
-			return
-		end if
-
-		my openItermSession(itermId of urlInfo, claudeId of urlInfo, launchDir of urlInfo)
+		my handleLink(theURL)
 	on error errMsg number errNum
-		display dialog "Agent Session failed (" & errNum & "):" & return & errMsg & return & return & theURL buttons {"OK"} default button 1
+		my showAlert("Agent Session failed (" & errNum & "):" & return & errMsg & return & return & theURL)
 	end try
 end open location
 
--- "launch" for a link that starts a new session, "resume" for every other, which checkAgentURL then accepts or refuses.
+on handleLink(theURL)
+	set urlInfo to my parseAgentURL(theURL)
+	set linkKind to my linkPath(urlInfo)
+	if linkKind is "use-computer" then
+		my openUseComputerLink(urlInfo)
+		return
+	end if
+
+	if linkKind is "launch" then
+		if my launchKind(urlInfo) is "claim" then
+			if unattended of urlInfo is "1" then
+				my openUnattendedClaim(urlInfo)
+			else
+				my openClaimLink(urlInfo)
+			end if
+		else
+			my openLaunchLink(urlInfo)
+		end if
+		return
+	end if
+
+	set refusalReason to my checkAgentURL(urlInfo)
+	if refusalReason is not "" then
+		my showAlert("Agent Session can't open this link (" & refusalReason & "):" & return & theURL)
+		return
+	end if
+
+	my openItermSession(itermId of urlInfo, claudeId of urlInfo, launchDir of urlInfo)
+end handleLink
+
+-- "launch" for a link that starts a new session, "use-computer" for one that makes this Mac the session computer,
+-- "resume" for every other, which checkAgentURL then accepts or refuses.
 on linkPath(urlInfo)
 	if hostName of urlInfo is "launch" then return "launch"
+	if hostName of urlInfo is "use-computer" then return "use-computer"
 	return "resume"
 end linkPath
 
@@ -48,9 +71,9 @@ end launchKind
 -- four lines are the session id, directory, title and prompt file.
 on openClaimLink(launchInfo)
 	try
-		set claimOutput to do shell script (my launchHelperCommand("claim", {tenantId of launchInfo, launchId of launchInfo}))
+		set claimOutput to do shell script (my launchHelperCommand("claim", {tenantId of launchInfo, launchId of launchInfo, ""}))
 	on error errMsg
-		display dialog "Agent Session can't start this session (" & errMsg & ")." buttons {"OK"} default button 1
+		my showAlert("Agent Session can't start this session (" & errMsg & ").")
 		return
 	end try
 
@@ -62,18 +85,60 @@ on openClaimLink(launchInfo)
 	my typeInNewItermTab(do shell script (my launchHelperCommand("build-command", {claimedSession, claimedDir, claimedTitle, claimedPromptFile})))
 end openClaimLink
 
+-- Never opens a dialog of its own. A failure after ai-workflow-app answered, or did not answer in time, is reported with `launch fail`, and ai-workflow-app tries to report its own failures once it has found the launch. If no report gets through, an unclaimed launch goes back to a draft after 90 seconds, once the listener or an open board notices, and a claimed one stays on Starting, and after 5 minutes the board offers Back to draft.
+on openUnattendedClaim(launchInfo)
+	try
+		set claimOutput to do shell script (my launchHelperCommand("claim", {tenantId of launchInfo, launchId of launchInfo, "1"}))
+	on error errMsg number errNum
+		if errNum is AFTER_CLAIM_EXIT then my reportFailedStart(launchInfo, errMsg)
+		return
+	end try
+
+	try
+		set claimLines to paragraphs of claimOutput
+		set claimedSession to item 1 of claimLines
+		set claimedDir to item 2 of claimLines
+		set claimedTitle to item 3 of claimLines
+		set claimedPromptFile to item 4 of claimLines
+		my typeInNewItermTab(do shell script (my launchHelperCommand("build-command", {claimedSession, claimedDir, claimedTitle, claimedPromptFile})))
+	on error errMsg
+		my reportFailedStart(launchInfo, errMsg)
+	end try
+end openUnattendedClaim
+
+-- Tells the app this computer could not start the claimed launch. A report that fails too is dropped: nobody is there to read it.
+on reportFailedStart(launchInfo, failureReason)
+	set shownReason to failureReason
+	if shownReason is "" then set shownReason to "Agent Session couldn't start the session"
+	try
+		do shell script (my launchHelperCommand("fail", {tenantId of launchInfo, launchId of launchInfo, shownReason}))
+	end try
+end reportFailedStart
+
+-- Runs `ai-workflow-app computer use` and shows its answer, or why it failed, in a dialog that closes itself.
+on openUseComputerLink(useInfo)
+	set answerText to ""
+	try
+		set answerText to do shell script (my launchHelperCommand("use-computer", {tenantId of useInfo}))
+	on error errMsg
+		set answerText to errMsg
+		if answerText is "" then set answerText to "Agent Session couldn't set up this computer."
+	end try
+	my showTimedAlert(answerText, 30)
+end openUseComputerLink
+
 -- Refuses a malformed link outright; opens a link the board signed; asks before opening any other whose prompt fits the dialog, and refuses the rest.
 on openLaunchLink(launchInfo)
 	set refusalReason to my launchRefusal(launchInfo)
 	if refusalReason is not "" then
-		display dialog "Agent Session can't start this session (" & refusalReason & ")." buttons {"OK"} default button 1
+		my showAlert("Agent Session can't start this session (" & refusalReason & ").")
 		return
 	end if
 
 	set trustStatus to my launchTrust(launchInfo)
 	set gateDecision to my launchGate(trustStatus, launchPrompt of launchInfo)
 	if gateDecision is "refuse" then
-		display dialog "Agent Session can't start this session: the link can't be confirmed as coming from the board, and its prompt is longer than " & UNSIGNED_PROMPT_LIMIT & " characters, too long to show for confirmation." buttons {"OK"} default button 1
+		my showAlert("Agent Session can't start this session: the link can't be confirmed as coming from the board, and its prompt is longer than " & UNSIGNED_PROMPT_LIMIT & " characters, too long to show for confirmation.")
 		return
 	end if
 
@@ -103,6 +168,10 @@ end launchGate
 
 -- True when the user chose to start a session from a link the board's signature does not vouch for.
 on confirmUnsignedLaunch(launchInfo, trustStatus)
+	if my testLogPath() is not "" then
+		my logTestEvent("dialog", "confirm unsigned launch")
+		return false
+	end if
 	set whyText to "it has no valid signature from the board"
 	if trustStatus is "expired" then set whyText to "its signature has expired"
 	if trustStatus is "no-key" then set whyText to "no usable board launch key is set up on this Mac"
@@ -272,8 +341,40 @@ on confirmResumeAfterFailedLookup(lookupResult)
 	return userChoice is "Resume anyway"
 end confirmResumeAfterFailedLookup
 
+-- An OK dialog, or a line in the test log.
+on showAlert(alertText)
+	if my testLogPath() is not "" then
+		my logTestEvent("dialog", alertText)
+		return
+	end if
+	display dialog alertText buttons {"OK"} default button 1
+end showAlert
+
+-- An OK dialog that closes itself after the given number of seconds, or a line in the test log.
+on showTimedAlert(alertText, secondsToWait)
+	if my testLogPath() is not "" then
+		my logTestEvent("dialog", alertText)
+		return
+	end if
+	display dialog alertText buttons {"OK"} default button 1 giving up after secondsToWait
+end showTimedAlert
+
+on testLogPath()
+	return system attribute "AGENT_SESSION_TEST_LOG"
+end testLogPath
+
+on logTestEvent(eventKind, eventText)
+	do shell script "printf '%s\\n' " & quoted form of (eventKind & ": " & eventText) & " >> " & quoted form of my testLogPath()
+end logTestEvent
+
 -- Opens a new iTerm2 tab, or a window when none is open, and types the command into it.
 on typeInNewItermTab(theCommand)
+	if my testLogPath() is not "" then
+		set typeFailure to system attribute "AGENT_SESSION_TEST_TYPE_FAILURE"
+		if typeFailure is not "" then error typeFailure
+		my logTestEvent("type", theCommand)
+		return
+	end if
 	tell application "iTerm2"
 		activate
 		if (count of windows) is 0 then
@@ -333,7 +434,7 @@ on parseAgentURL(theURL)
 	set pathSplit to my splitOnce(item 2 of schemeSplit, "?")
 	set queryText to item 2 of pathSplit
 	set hostSplit to my splitOnce(item 1 of pathSplit, "/")
-	return {hostName:item 1 of hostSplit, itermId:item 2 of hostSplit, claudeId:my queryParam(queryText, "claude"), launchDir:my queryParam(queryText, "cwd"), sessionId:my queryParam(queryText, "session"), expiry:my queryParam(queryText, "exp"), launchTitle:my queryParam(queryText, "title"), launchPrompt:my queryParam(queryText, "prompt"), signature:my queryParam(queryText, "sig"), tenantId:my queryParam(queryText, "tenant"), launchId:my queryParam(queryText, "launch")}
+	return {hostName:item 1 of hostSplit, itermId:item 2 of hostSplit, claudeId:my queryParam(queryText, "claude"), launchDir:my queryParam(queryText, "cwd"), sessionId:my queryParam(queryText, "session"), expiry:my queryParam(queryText, "exp"), launchTitle:my queryParam(queryText, "title"), launchPrompt:my queryParam(queryText, "prompt"), signature:my queryParam(queryText, "sig"), tenantId:my queryParam(queryText, "tenant"), launchId:my queryParam(queryText, "launch"), unattended:my queryParam(queryText, "unattended")}
 end parseAgentURL
 
 on splitOnce(theText, theDelim)

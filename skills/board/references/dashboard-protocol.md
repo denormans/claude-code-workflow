@@ -362,6 +362,13 @@ Cases that are always entangled, not judgement calls:
 - A deferral-gate question (contract rule 5) — "fix it here" is one of its two answers by
   construction, so it can always change what ships.
 
+**An unsettled found-work request holds the pull request too.** "Do it here" is one of its plausible
+answers, so the current pull request's ready-for-review, human review and merge approvals wait until it
+is settled
+(`skills/board/references/starting-sessions.md` §While a request is open). The CLI's guard counts open
+questions, not approvals, so it does not catch a launch request. A launch request from the Renovate
+monitor holds nothing.
+
 **Exactly four** kinds of approval are not advancement approvals, and all four are recognisable
 from the approval alone, without reference to the open question:
 
@@ -369,8 +376,9 @@ from the approval alone, without reference to the open question:
 - a **credential / auth / environment ask** — it is not advancement at all;
 - a **checkpoint** — the harness paused the session (a usage limit, a stalled teardown, or a
   similar external stop) with nothing for the user to decide, only to act on;
-- a **launch request** — it asks to start a separate session and moves this work nowhere. Declare
-  it only when the approval's prompt states the directory, title and exact starting prompt.
+- a **launch request** — it asks to start a separate session, and moves this work nowhere. A
+  found-work one also covers that session's ticket, when there is one. Declare it only when the
+  approval's prompt states the directory, title and exact starting prompt.
 
 There is no fifth "unrelated subject" category. *"An approval the open question cannot change"* is
 not an exemption, it is this rule's own precondition restated — the rule already reads "an item whose
@@ -425,8 +433,9 @@ harness-initiated, external, and decision-free; approving a merge is a decision 
 `--approval-kind checkpoint` on that prompt is the same visible defect as the two above.
 
 **A concrete false case for `launch`:** *"merge this PR"* is not a launch request — it asks the user
-to advance the work, which is exactly what an advancement approval is. A launch request asks only to
-start a separate session and states its directory, title and starting prompt.
+to advance the work, which is exactly what an advancement approval is. A launch request asks only for
+a separate session, plus its ticket where a found-work request covers one, and states its directory,
+title and starting prompt.
 `--approval-kind launch` on that prompt is the same visible defect as the three above.
 
 ## 4. Reconcile by channel

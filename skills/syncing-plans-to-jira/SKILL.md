@@ -233,8 +233,8 @@ Known gotchas when calling Jira MCP tools:
 - Don't. Creating the ticket for the plan you were told to sync is not gated — the approved design
   doc and its plan are the confirmation, and this skill is named in the ticket-creation exemption in
   `skills/workflow-guide/references/routing.md`. That exemption covers only the ticket for the plan
-  you were told to sync — every other ticket-filing in this workflow stays under the deferral gate
-  routing.md sets
+  you were told to sync — every other ticket-filing in this workflow needs the user's approval, as
+  routing.md's deferred-work rule sets out
 - What needs the user's approval is a **scope change** — cutting scope, or splitting work off into a
   separate ticket — and what they approve is the scope change itself, not the ticket that records it
   (`skills/workflow-guide/references/routing.md`, the deferred-work rule)

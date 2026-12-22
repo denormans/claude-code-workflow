@@ -151,7 +151,7 @@ lead is the stalled work — "I cannot finish this task" is a blocker and names 
 
 **A question that stalls nothing waits for the diff — hold it, and post it directly once the PR
 exists.** `--defer` is a different, narrower thing: it is for a deferral-gate post under contract
-rule 5 only — work you spotted that falls outside this story's scope — never a stand-in for
+rule 5 only — work you are deferring that falls outside this story's scope — never a stand-in for
 holding an ordinary non-blocking question about the story itself
 (`skills/board/references/escalation-contract.md` §Blocking vs. deferrable). For that one case, add
 `--defer` to the usual question post (same required flags, `--stalls none`) instead of posting it
@@ -162,6 +162,10 @@ question is answered by the work itself before the flush, drop it: `dashboard it
 --id "<id>" --reason "<what answered it>"`, where `<id>` is the `deferredId` `--defer` printed, or
 one read back from `dashboard item list-deferred`. It is removed, and the user never hears of it —
 they read only the questions still open.
+
+**Work you spotted that neither this ticket nor its epic needs, and that is ready to start, is not a
+deferral.** Report it to the team lead, who asks for its own ticket and session
+(`skills/board/references/starting-sessions.md`). You never post that request or start a session.
 
 **A small addition the team lead would recommend doing in this PR is done, not asked**, subject to
 the scope test below — it narrows bright line 4 only, and leaves the other four untouched. It is

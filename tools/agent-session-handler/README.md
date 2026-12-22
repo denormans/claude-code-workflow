@@ -158,6 +158,51 @@ recovers it: with no agent registered after 5 minutes, the session reads as not 
 
 Signed links, and the dialog for links the board did not sign, still work for the local backend.
 
+### Phone starts
+
+A start from the phone opens a claim link with `&unattended=1` on the computer the account chose to run
+phone starts, with nobody at the Mac:
+
+```
+agent-session://launch?tenant=<appTenantId>&launch=<launchId>&unattended=1
+```
+
+The handler runs `ai-workflow-app launch claim --tenant <appTenantId> --launch <launchId> --unattended`
+and opens no dialog of its own on any path: an open dialog would hold up every later link.
+
+When `ai-workflow-app` doesn't answer within 150 seconds, answers with something unusable, or the handler
+then fails (a refused value, the prompt file, the command or typing into iTerm2), the launch may be
+claimed. The handler then runs `ai-workflow-app launch fail --tenant <appTenantId> --launch <launchId> --reason <why>`,
+which returns the session to a draft with the reason.
+
+`ai-workflow-app` tries to report a failure itself once it has found the launch, and the handler tries to
+report one with `launch fail` in the cases above, so the board can show why the start failed. When no
+report is made or none gets through (this computer isn't signed in to the account, the launch isn't found,
+`ai-workflow-app` is missing or can't run, or the network is down), what happens depends on whether the
+launch was claimed. An unclaimed start goes back to a draft after 90 seconds, saying why, once
+this Mac's listener or an open board notices. A claimed start stays on Starting, and after
+5 minutes the board offers a Back to draft button.
+
+Only a claim link can be unattended: any other `launch` link ignores `unattended=1` and asks as above.
+
+macOS asks once whether Agent Session may control iTerm2, and that question waits for someone at the Mac.
+After every install, start a session at the Mac from a board link and allow it before relying on phone
+starts: each build is signed ad hoc, so don't assume an earlier answer carries over.
+
+### Use this computer
+
+```
+agent-session://use-computer?tenant=<appTenantId>
+```
+
+The handler runs `ai-workflow-app computer use --tenant <appTenantId>`, which makes this computer the
+one that runs phone starts, and shows the answer, or why it failed, in a dialog that closes itself after
+30 seconds.
+
+Both links need this version of the Agent Session app and a version of `ai-workflow-app` that has the
+`launch claim --unattended`, `launch fail` and `computer use` commands. The installed Agent Session app
+does not change when the plugin updates: run `tools/agent-session-handler/install.sh` again to update it.
+
 ### Launch command
 
 The handler types a launch command into the new tab. The default is:

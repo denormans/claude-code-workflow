@@ -18,10 +18,15 @@ import time
 #       writes the prompt to a new private file and prints its path
 #   launch-link.py build-command <session> <cwd> <title> <prompt file>
 #       prints the command to type, from ~/.config/agent-session/launch-command or the default
-#   launch-link.py claim <tenant> <launch>
-#       runs `ai-workflow-app launch claim`, validates what it returns, writes the prompt file and prints
-#       the session id, directory, title and prompt file path, one per line; exits 1 with the reason otherwise
-# AGENT_SESSION_CONFIG_DIR overrides ~/.config/agent-session, for tests.
+#   launch-link.py claim <tenant> <launch> <1 or empty>
+#       runs `ai-workflow-app launch claim` (with --unattended for 1), validates what it returns, writes the prompt
+#       file and prints the session id, directory, title and prompt file path, one per line; exits 1 with the
+#       reason otherwise. An unattended claim exits 3 instead when the app may have taken the launch: it did not answer in time, or its answer was unusable.
+#   launch-link.py fail <tenant> <launch> <reason>
+#       runs `ai-workflow-app launch fail`, which returns a claimed launch's session to a draft
+#   launch-link.py use-computer <tenant>
+#       runs `ai-workflow-app computer use` and prints its answer
+# AGENT_SESSION_CONFIG_DIR overrides ~/.config/agent-session, and AGENT_SESSION_APP_TIMEOUT_SECONDS the 150 seconds the app may take, for tests.
 
 UUID = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -67,7 +72,9 @@ SIGNATURE_CONTEXT = "agent-session-launch-v1"
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_TITLE_CHARS = 200
 MAX_FRESH_SECONDS = 150
-CLAIM_TIMEOUT_SECONDS = 150
+APP_TIMEOUT_SECONDS = int(os.environ.get("AGENT_SESSION_APP_TIMEOUT_SECONDS") or 150)
+# claim's exit status for an unattended claim the app may have taken but whose answer never arrived or could not be used.
+AFTER_CLAIM_EXIT = 3
 DEFAULT_APP = os.path.join(os.path.expanduser("~"), ".local", "bin", "ai-workflow-app")
 PROMPT_FILE_MAX_AGE_SECONDS = 24 * 60 * 60
 DEFAULT_TEMPLATE = (
@@ -76,19 +83,25 @@ DEFAULT_TEMPLATE = (
 )
 
 
+class AppTimedOut(SystemExit):
+    pass
+
+
 def main() -> None:
     subcommands = {
         "validate": (validate, 4),
         "verify": (verify, 6),
         "write-prompt": (write_prompt, 1),
         "build-command": (build_command, 4),
-        "claim": (claim, 2),
+        "claim": (claim, 3),
+        "fail": (fail, 3),
+        "use-computer": (use_computer, 1),
     }
 
     name = sys.argv[1] if len(sys.argv) > 1 else ""
     args = sys.argv[2:]
     if name not in subcommands or len(args) != subcommands[name][1]:
-        raise SystemExit("usage: launch-link.py validate|verify|write-prompt|build-command|claim <values>")
+        raise SystemExit("usage: launch-link.py validate|verify|write-prompt|build-command|claim|fail|use-computer <values>")
 
     result = subcommands[name][0](*args)
     if result:
@@ -181,20 +194,63 @@ def build_command(session: str, cwd: str, title: str, prompt_file: str) -> str:
     return PLACEHOLDER.sub(lambda match: values[match.group(1)], read_template())
 
 
-def claim(tenant: str, launch: str) -> str:
+def claim(tenant: str, launch: str, unattended: str) -> str:
+    arguments = ["launch", "claim", "--tenant", tenant, "--launch", launch]
+    if unattended == "1":
+        arguments.append("--unattended")
+
+    try:
+        output = run_app(arguments)
+    except AppTimedOut as failure:
+        if unattended == "1":
+            exit_after_claim(failure.code)
+        raise
+
+    try:
+        session, cwd, title, prompt = claimed_values(output)
+        refusal = validate(session, cwd, title, prompt)
+        if refusal:
+            raise SystemExit(refusal)
+        result = "\n".join((session, cwd, title, write_prompt(prompt)))
+        result.encode(sys.stdout.encoding or "utf-8")
+        return result
+    except (SystemExit, Exception) as failure:
+        if unattended != "1":
+            raise
+        exit_after_claim(failure.code if isinstance(failure, SystemExit) else f"the answer could not be used: {failure}")
+
+
+# An unattended claim the app may already have taken: the reason on stderr and a status the handler reports to the app.
+def exit_after_claim(reason: str) -> None:
+    print(reason if reason.startswith("ai-workflow-app") else reason[:1].upper() + reason[1:], file=sys.stderr)
+    sys.exit(AFTER_CLAIM_EXIT)
+
+
+def fail(tenant: str, launch: str, reason: str) -> str:
+    run_app(["launch", "fail", "--tenant", tenant, "--launch", launch, "--reason", reason])
+    return ""
+
+
+def use_computer(tenant: str) -> str:
+    answer = run_app(["computer", "use", "--tenant", tenant]).decode("utf-8", "replace").strip()
+    return answer or "Done."
+
+
+# The app's stdout, or exits with why it could not run, did not answer in time or exited non-zero.
+def run_app(arguments: list) -> bytes:
     app = app_path()
     if not (os.path.isfile(app) and os.access(app, os.X_OK)):
         raise SystemExit(f"ai-workflow-app not found at {app}")
 
     try:
         done = subprocess.run(
-            [app, "launch", "claim", "--tenant", tenant, "--launch", launch],
+            [app, *arguments],
             capture_output=True,
             env=app_environment(),
-            timeout=CLAIM_TIMEOUT_SECONDS,
+            timeout=APP_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        raise SystemExit(f"ai-workflow-app did not answer within {CLAIM_TIMEOUT_SECONDS} seconds")
+        raise AppTimedOut(f"ai-workflow-app did not answer within {APP_TIMEOUT_SECONDS} seconds")
     except OSError as error:
         raise SystemExit(f"ai-workflow-app could not run: {error}")
 
@@ -202,12 +258,7 @@ def claim(tenant: str, launch: str) -> str:
         reason = done.stderr.decode("utf-8", "replace").strip()
         raise SystemExit(reason or f"ai-workflow-app exited with status {done.returncode}")
 
-    session, cwd, title, prompt = claimed_values(done.stdout)
-    refusal = validate(session, cwd, title, prompt)
-    if refusal:
-        raise SystemExit(refusal)
-
-    return "\n".join((session, cwd, title, write_prompt(prompt)))
+    return done.stdout
 
 
 # The four strings of the app's one-line JSON answer, or exits with why the answer is unusable.

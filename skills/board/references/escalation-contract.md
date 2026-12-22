@@ -107,7 +107,9 @@ back here for them.
 
 This carve-out is about work you are **doing**. It is not a change to the deferral gate (contract
 rule 5), which governs work you decide **not** to do — deferring is still the user's call, every
-time, at the moment you decide.
+time, at the moment you decide. Nor does it change what happens to work that is ready to start and belongs
+to neither the ticket nor the epic, which gets its own ticket and session on the user's approval
+(`skills/board/references/starting-sessions.md`).
 
 ### The force-push carve-out
 

@@ -412,11 +412,11 @@ if command -v osascript >/dev/null 2>&1 && command -v osacompile >/dev/null 2>&1
       -e "tell handlerScript to parseAgentURL(\"$1\")"
   }
 
-  expect_line "full URL with a percent-encoded cwd containing a space" "hostName:iterm, itermId:AB-12, claudeId:c1, launchDir:/a b/c, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:" parse 'agent-session://iterm/AB-12?claude=c1&cwd=%2Fa%20b%2Fc'
+  expect_line "full URL with a percent-encoded cwd containing a space" "hostName:iterm, itermId:AB-12, claudeId:c1, launchDir:/a b/c, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:, unattended:" parse 'agent-session://iterm/AB-12?claude=c1&cwd=%2Fa%20b%2Fc'
 
-  expect_line "unknown host is returned as-is for the caller to refuse" "hostName:other, itermId:x, claudeId:, launchDir:, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:" parse 'agent-session://other/x'
+  expect_line "unknown host is returned as-is for the caller to refuse" "hostName:other, itermId:x, claudeId:, launchDir:, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:, unattended:" parse 'agent-session://other/x'
 
-  expect_line "URL missing the claude param leaves claudeId empty" "hostName:iterm, itermId:AB-12, claudeId:, launchDir:/d, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:" parse 'agent-session://iterm/AB-12?cwd=%2Fd'
+  expect_line "URL missing the claude param leaves claudeId empty" "hostName:iterm, itermId:AB-12, claudeId:, launchDir:/d, sessionId:, expiry:, launchTitle:, launchPrompt:, signature:, tenantId:, launchId:, unattended:" parse 'agent-session://iterm/AB-12?cwd=%2Fd'
 
   build() {
     osascript -e "set handlerScript to load script POSIX file \"$TMP_ROOT/handler.scpt\"" \
@@ -495,8 +495,8 @@ if command -v osascript >/dev/null 2>&1 && command -v osacompile >/dev/null 2>&1
   expect_line "a launch link takes the launch path" "launch" in_handler 'linkPath(parseAgentURL("agent-session://launch?session=x"))'
   expect_line "an iterm link takes the resume path" "resume" in_handler 'linkPath(parseAgentURL("agent-session://iterm/AB-12?claude=c1&cwd=%2Fd"))'
   expect_line "a link with an unknown host takes the resume path, where it is refused" "resume" in_handler 'linkPath(parseAgentURL("agent-session://other/x"))'
-  expect_line "a launch link's fields are decoded, a plus as a space and %2B as a plus" "hostName:launch, itermId:, claudeId:, launchDir:/a b, sessionId:S1, expiry:123, launchTitle:T x, launchPrompt:p+q, signature:ab, tenantId:, launchId:" in_handler 'parseAgentURL("agent-session://launch?session=S1&exp=123&cwd=%2Fa%20b&title=T+x&prompt=p%2Bq&sig=ab")'
-  expect_line "a launch link without a title decodes it as empty" "hostName:launch, itermId:, claudeId:, launchDir:, sessionId:S1, expiry:, launchTitle:, launchPrompt:hi, signature:, tenantId:, launchId:" in_handler 'parseAgentURL("agent-session://launch?session=S1&prompt=hi")'
+  expect_line "a launch link's fields are decoded, a plus as a space and %2B as a plus" "hostName:launch, itermId:, claudeId:, launchDir:/a b, sessionId:S1, expiry:123, launchTitle:T x, launchPrompt:p+q, signature:ab, tenantId:, launchId:, unattended:" in_handler 'parseAgentURL("agent-session://launch?session=S1&exp=123&cwd=%2Fa%20b&title=T+x&prompt=p%2Bq&sig=ab")'
+  expect_line "a launch link without a title decodes it as empty" "hostName:launch, itermId:, claudeId:, launchDir:, sessionId:S1, expiry:, launchTitle:, launchPrompt:hi, signature:, tenantId:, launchId:, unattended:" in_handler 'parseAgentURL("agent-session://launch?session=S1&prompt=hi")'
   expect_line "a decoded multi-line prompt keeps every line feed, the last one included" $'a\nb\n' in_handler 'launchPrompt of parseAgentURL("agent-session://launch?prompt=a%0Ab%0A")'
 
   SIGNED_URL="$(launch_url "$LAUNCH_SESSION" "$FRESH_EXP" "$TMP_ROOT" "My title" "$MULTILINE_PROMPT" "$GOOD_SIG")"
@@ -543,6 +543,79 @@ if command -v osascript >/dev/null 2>&1 && command -v osacompile >/dev/null 2>&1
   check "the handler's launch command delivers the decoded prompt byte for byte" "0" "$?"
 
   expect_line "a resume link with an unknown host is still refused" "unknown host" check_url "agent-session://other/$GOOD_ITERM"
+
+  # --- phone starts: links opened with a stub app, every dialog and typed command logged instead of shown ---
+  expect_line "a use-computer link takes its own path" "use-computer" in_handler 'linkPath(parseAgentURL("agent-session://use-computer?tenant=T1"))'
+  expect_line "a claim link reads unattended=1" "1" in_handler 'unattended of parseAgentURL("agent-session://launch?tenant=T&launch=L&unattended=1")'
+  expect_line "a claim link without the flag reads it as empty" "" in_handler 'unattended of parseAgentURL("agent-session://launch?tenant=T&launch=L")'
+
+  PHONE_DIR="$TMP_ROOT/phone"
+  PHONE_WORK="$PHONE_DIR/work"
+  mkdir -p "$PHONE_WORK"
+  # A config dir whose stub app appends its arguments to <name>.args and runs "$3" for `launch claim`, "$4" for any other call.
+  phone_config() {
+    mkdir -p "$PHONE_DIR/$1"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/%s.args"\nif [ "$2" = claim ]; then\n%s\nelse\n%s\nfi\n' "$PHONE_DIR" "$1" "$2" "$3" > "$PHONE_DIR/$1/app"
+    chmod +x "$PHONE_DIR/$1/app"
+    printf '%s\n' "$PHONE_DIR/$1/app" > "$PHONE_DIR/$1/app-command"
+  }
+  phone_link() {
+    : > "$PHONE_DIR/$1.log"
+    rm -f "$PHONE_DIR/$1.args"
+    AGENT_SESSION_TEST_LOG="$PHONE_DIR/$1.log" AGENT_SESSION_CONFIG_DIR="$PHONE_DIR/$1" TMPDIR="$PROMPT_TMP" in_handler "handleLink(\"$2\")"
+  }
+  PHONE_ANSWER="printf '{\"claudeSessionId\":\"$LAUNCH_SESSION\",\"directory\":\"$PHONE_WORK\",\"title\":\"t\",\"prompt\":\"hello\"}\\n'"
+  PHONE_CLAIM="agent-session://launch?tenant=T1&launch=L1&unattended=1"
+
+  phone_config refused "echo 'this launch has already been opened' >&2; exit 1" "exit 0"
+  capture phone_link refused "$PHONE_CLAIM"
+  check "an unattended refusal exits cleanly" "0" "$CAP_RC"
+  check "an unattended refusal shows no dialog" "0" "$(wc -c < "$PHONE_DIR/refused.log" | tr -d ' ')"
+  check "an unattended refusal does not run launch fail" "launch claim --tenant T1 --launch L1 --unattended" "$(cat "$PHONE_DIR/refused.args")"
+
+  capture phone_link refused "agent-session://launch?tenant=T1&launch=L1"
+  check "an attended refusal still shows its dialog" "dialog: Agent Session can't start this session (this launch has already been opened)." "$(cat "$PHONE_DIR/refused.log")"
+  check "an attended claim does not pass --unattended" "launch claim --tenant T1 --launch L1" "$(cat "$PHONE_DIR/refused.args")"
+
+  phone_config started "$PHONE_ANSWER" "exit 0"
+  capture phone_link started "$PHONE_CLAIM"
+  check "an unattended claim that works types the session command and shows no dialog" "0" "$(grep -c '^dialog' "$PHONE_DIR/started.log")"
+  check "an unattended claim that works types one command" "1" "$(grep -c "^type: cd '$PHONE_WORK'" "$PHONE_DIR/started.log")"
+  check "an unattended claim that works does not run launch fail" "launch claim --tenant T1 --launch L1 --unattended" "$(cat "$PHONE_DIR/started.args")"
+
+  phone_config badanswer "echo not json" "exit 0"
+  capture phone_link badanswer "$PHONE_CLAIM"
+  check "an unusable answer shows no dialog" "0" "$(wc -c < "$PHONE_DIR/badanswer.log" | tr -d ' ')"
+  printf '%s\n%s\n' "launch claim --tenant T1 --launch L1 --unattended" "launch fail --tenant T1 --launch L1 --reason ai-workflow-app's answer is not valid JSON" > "$CAP_EXP"
+  cmp -s "$PHONE_DIR/badanswer.args" "$CAP_EXP"
+  check "an unusable answer runs launch fail once with the reason" "0" "$?"
+
+  phone_config badreport "echo not json" "exit 1"
+  capture phone_link badreport "$PHONE_CLAIM"
+  check "a launch fail that itself fails shows no dialog either" "0" "$(wc -c < "$PHONE_DIR/badreport.log" | tr -d ' ')"
+
+  phone_config typefail "$PHONE_ANSWER" "exit 0"
+  AGENT_SESSION_TEST_TYPE_FAILURE="iTerm2 got an error: not allowed" capture phone_link typefail "$PHONE_CLAIM"
+  check "a failure typing into iTerm2 shows no dialog" "0" "$(grep -c '^dialog' "$PHONE_DIR/typefail.log")"
+  check "a failure typing into iTerm2 runs launch fail once with the reason" "launch fail --tenant T1 --launch L1 --reason iTerm2 got an error: not allowed" "$(sed -n 2p "$PHONE_DIR/typefail.args")"
+  check "a failure typing into iTerm2 runs nothing else" "2" "$(wc -l < "$PHONE_DIR/typefail.args" | tr -d ' ')"
+
+  phone_config baddir "printf '{\"claudeSessionId\":\"$LAUNCH_SESSION\",\"directory\":\"/no/such/dir\",\"title\":\"t\",\"prompt\":\"hello\"}\\n'" "exit 0"
+  capture phone_link baddir "$PHONE_CLAIM"
+  check "a refused directory runs launch fail with the reason" "launch fail --tenant T1 --launch L1 --reason The directory is not an existing absolute path" "$(sed -n 2p "$PHONE_DIR/baddir.args")"
+
+  UNSIGNED_UNATTENDED_URL="$(launch_url "$LAUNCH_SESSION" "$FRESH_EXP" "$PHONE_WORK" "My title" "hi" "bad")&unattended=1&tenant=T1&launch=L1"
+  expect_line "an unsigned launch link with unattended=1 takes the signed path" "signed" in_handler "launchKind(parseAgentURL(\"$UNSIGNED_UNATTENDED_URL\"))"
+  capture phone_link refused "$UNSIGNED_UNATTENDED_URL"
+  check "an unsigned launch link with unattended=1 still asks" "dialog: confirm unsigned launch" "$(cat "$PHONE_DIR/refused.log")"
+
+  phone_config usecomputer "true" "echo 'This Mac now runs your phone starts.'"
+  capture phone_link usecomputer "agent-session://use-computer?tenant=T1"
+  check "a use-computer link runs computer use for the tenant" "computer use --tenant T1" "$(cat "$PHONE_DIR/usecomputer.args")"
+  check "a use-computer link shows the app's answer" "dialog: This Mac now runs your phone starts." "$(cat "$PHONE_DIR/usecomputer.log")"
+  phone_config usefail "true" "echo 'this computer is not signed in' >&2; exit 1"
+  capture phone_link usefail "agent-session://use-computer?tenant=T1"
+  check "a failing use-computer link shows the reason" "dialog: this computer is not signed in" "$(cat "$PHONE_DIR/usefail.log")"
 else
   echo "SKIP: osascript/osacompile not available (handler.applescript)"
 fi
@@ -566,7 +639,7 @@ if command -v python3 >/dev/null 2>&1; then
     printf '%s\n' "$CLAIM_DIR/$name/app" > "$CLAIM_DIR/$name/app-command"
   }
   claim_run() {
-    AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/$1" TMPDIR="$CLAIM_TMP" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" claim T1 L1
+    AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/$1" TMPDIR="$CLAIM_TMP" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" claim T1 L1 ""
   }
 
   claim_config ok "printf '{\"claudeSessionId\":\"$CLAIM_SESSION\",\"directory\":\"$CLAIM_WORK\",\"title\":\"My title\",\"prompt\":\"line one\\\\nline two\"}\\n'"
@@ -586,7 +659,7 @@ if command -v python3 >/dev/null 2>&1; then
   mkdir -p "$CLAIM_DIR/fakehome/.local/bin"
   printf '#!/bin/bash\nprintf "{\\"claudeSessionId\\":\\"%s\\",\\"directory\\":\\"%s\\",\\"title\\":\\"t\\",\\"prompt\\":\\"p\\"}\\n"\n' "$CLAIM_SESSION" "$CLAIM_WORK" > "$CLAIM_DIR/fakehome/.local/bin/claim-fixture-node"
   chmod +x "$CLAIM_DIR/fakehome/.local/bin/claim-fixture-node"
-  capture env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$CLAIM_DIR/fakehome" AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/needsnode" TMPDIR="$CLAIM_TMP" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" claim T1 L1
+  capture env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$CLAIM_DIR/fakehome" AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/needsnode" TMPDIR="$CLAIM_TMP" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" claim T1 L1 ""
   check "claim finds node for the app under the applet's minimal PATH: exits 0" "0" "$CAP_RC"
   check "claim finds node for the app under the applet's minimal PATH: session id" "$CLAIM_SESSION" "$(head -n 1 "$CAP_OUT")"
 
@@ -605,6 +678,43 @@ if command -v python3 >/dev/null 2>&1; then
 
   claim_config notjson "echo not json"
   expect_failure "claim refuses an answer that is not JSON" 1 "ai-workflow-app's answer is not valid JSON" claim_run notjson
+
+  unattended_run() {
+    AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/$1" TMPDIR="$CLAIM_TMP" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" claim T1 L1 1
+  }
+  capture unattended_run ok
+  check "an unattended claim passes --unattended to the app" "launch claim --tenant T1 --launch L1 --unattended" "$(cat "$CLAIM_DIR/ok.args")"
+  check "an unattended claim that works exits 0" "0" "$CAP_RC"
+  expect_failure "an unattended claim the app refuses exits 1" 1 "this launch has already been opened" unattended_run fail
+  expect_failure "an unattended claim with an unusable answer exits 3" 3 "ai-workflow-app's answer is not valid JSON" unattended_run notjson
+  expect_failure "an unattended claim with a refused directory exits 3" 3 "The directory is not an existing absolute path" unattended_run relative
+
+  claim_config surrogate "printf '{\"claudeSessionId\":\"$CLAIM_SESSION\",\"directory\":\"$CLAIM_WORK\",\"title\":\"t\",\"prompt\":\"a\\\\ud800b\"}\\n'"
+  capture unattended_run surrogate
+  check "an unattended claim whose answer cannot be written exits 3" "3" "$CAP_RC"
+  check "an unattended claim whose answer cannot be written reports a capitalised reason" "The answer could not be used" "$(head -c 28 "$CAP_ERR")"
+  capture claim_run surrogate
+  check "an attended claim whose answer cannot be written still exits non-zero" "1" "$CAP_RC"
+
+  claim_config slow "sleep 5"
+  AGENT_SESSION_APP_TIMEOUT_SECONDS=1 expect_failure "an unattended claim the app does not answer in time exits 3" 3 "ai-workflow-app did not answer within 1 seconds" unattended_run slow
+  AGENT_SESSION_APP_TIMEOUT_SECONDS=1 expect_failure "an attended claim the app does not answer in time exits 1" 1 "ai-workflow-app did not answer within 1 seconds" claim_run slow
+
+  claim_config failed "exit 0"
+  fail_run() {
+    AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/$1" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" fail T1 L1 "a reason with spaces"
+  }
+  expect_silent "fail reports the reason to the app" fail_run failed
+  check "fail passes the tenant, launch and reason as separate arguments" "launch fail --tenant T1 --launch L1 --reason a reason with spaces" "$(cat "$CLAIM_DIR/failed.args")"
+  claim_config failedbad "echo 'no such launch' >&2; exit 1"
+  expect_failure "fail reports the app's refusal" 1 "no such launch" fail_run failedbad
+
+  claim_config usecomp "echo 'Done for T1'"
+  use_run() {
+    AGENT_SESSION_CONFIG_DIR="$CLAIM_DIR/$1" "$CLAIM_PYTHON" -I "$HANDLER_DIR/launch-link.py" use-computer T1
+  }
+  expect_line "use-computer prints the app's answer" "Done for T1" use_run usecomp
+  check "use-computer runs computer use for the tenant" "computer use --tenant T1" "$(cat "$CLAIM_DIR/usecomp.args")"
 fi
 
 echo ""
