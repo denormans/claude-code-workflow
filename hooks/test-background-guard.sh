@@ -28,7 +28,7 @@ jq -n '{agentType: "general-purpose"}' > "$META_DIR/agent-$SUBAGENT.meta.json"
 BASH_HEADER="REFUSED: you share your team lead's session, and nothing tells you when a background command finishes."
 MONITOR_HEADER="REFUSED: you share your team lead's session, and nothing would wake you when this monitor fired."
 form_for() {
-  printf 'Run it through one of these with your agent id, which tells you how it ended even after your turn ends:\n  a test suite (waits its turn for the test lock):  test-lock --agent "%s" -- <test command>\n  anything else (no lock):                          agent-run --agent "%s" -- <command>\nor run it in the foreground.\nTo run in another directory, put the cd inside the command: test-lock --agent "%s" -- bash -c '"'"'cd <dir> && <test command>'"'"'' "$1" "$1" "$1"
+  printf 'Run it through one of these with your agent id, which tells you how it ended even after your turn ends:\n  tests only (waits its turn for the test lock):  test-lock --agent "%s" -- <test command>\n  anything else, builds included (no lock):       agent-run --agent "%s" -- <command>\nor run it in the foreground.\nTo run in another directory, put the cd inside the command: test-lock --agent "%s" -- bash -c '"'"'cd <dir> && <test command>'"'"'' "$1" "$1" "$1"
 }
 refusal_text() {
   printf '%s\n\n%s\n' "$1" "$2"
@@ -37,7 +37,7 @@ TEAMMATE_BASH_REFUSAL=$(refusal_text "$BASH_HEADER" "$(form_for "$TEAMMATE")")
 TEAMMATE_NEWLINE_REFUSAL=$(printf '%s\n\n%s\n%s' "$BASH_HEADER" "$(form_for "$TEAMMATE")" \
   "Put the command on one line: a newline would run what follows it outside the recorder.")
 foreground_refusal() {
-  printf 'REFUSED: you share your team lead'"'"'s session. A foreground call that outlasts its timeout, as a lock wait can, is moved to the background, and only a test-lock run recorded with your own --agent id is then reported to you.\n\nRun it as: test-lock --agent "%s" -- <test command>\nA command that only mentions test-lock and has `--` later on is refused too: split it, or put --agent "%s" -- right after test-lock.\n' "$1" "$1"
+  printf 'REFUSED: you share your team lead'"'"'s session. A foreground call that outlasts its timeout, as a lock wait can, is moved to the background, and only a test-lock run recorded with your own --agent id is then reported to you.\n\nRun it as: test-lock --agent "%s" -- <test command>\nThe test lock is for tests only: run anything else without it.\nA command that only mentions test-lock and has `--` later on is refused too: split it, or put --agent "%s" -- right after test-lock.\n' "$1" "$1"
 }
 TEAMMATE_FOREGROUND_REFUSAL=$(foreground_refusal "$TEAMMATE")
 UNKNOWN_FOREGROUND_REFUSAL=$(foreground_refusal "$UNKNOWN")

@@ -111,7 +111,8 @@ These are Claude Code's own settings. The workflow depends on what they do.
 ### Test lock
 
 Agents run their tests through `test-lock` (`bin/test-lock`), so that one user's agents on a machine
-take turns running tests. It reads these:
+take turns running tests. It is for tests only: builds, voice or video generation, installs, lint,
+type checks and dev servers run without it. It reads these:
 
 | Variable | What it does |
 |---|---|

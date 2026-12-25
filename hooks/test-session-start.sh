@@ -467,8 +467,8 @@ Your agent id is aimpl-0123456789abcdef. You share your team lead'"'"'s session,
 Never run workflow-state bypass, or a dashboard session command other than status, key or heartbeat: they change your team lead'"'"'s state.
 Your hooks run in your team lead'"'"'s directory, not yours: give every command and file path in full, starting from your worktree.
 Nothing tells you when a background command finishes unless it runs through one of these with your agent id:
-  a test suite (waits its turn for the test lock):  test-lock --agent "aimpl-0123456789abcdef" -- <test command>
-  anything else (no lock):                          agent-run --agent "aimpl-0123456789abcdef" -- <command>
+  tests only (waits its turn for the test lock):  test-lock --agent "aimpl-0123456789abcdef" -- <test command>
+  anything else, builds included (no lock):       agent-run --agent "aimpl-0123456789abcdef" -- <command>
 To run in another directory, put the cd inside the command: test-lock --agent "aimpl-0123456789abcdef" -- bash -c '"'"'cd <dir> && <test command>'"'"'
 When it finishes, a message tells you how it ended, even after your turn has ended. The Monitor tool is not available to you.
 </EXTREMELY_IMPORTANT>'

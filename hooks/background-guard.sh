@@ -87,8 +87,8 @@ if [[ -z "$ACTOR_ID" ]]; then
   FORM="Your agent id is malformed, so no background command can report back to you. Report this to your team lead."
 else
   FORM="Run it through one of these with your agent id, which tells you how it ended even after your turn ends:
-  a test suite (waits its turn for the test lock):  test-lock --agent \"${ACTOR_ID}\" -- <test command>
-  anything else (no lock):                          agent-run --agent \"${ACTOR_ID}\" -- <command>
+  tests only (waits its turn for the test lock):  test-lock --agent \"${ACTOR_ID}\" -- <test command>
+  anything else, builds included (no lock):       agent-run --agent \"${ACTOR_ID}\" -- <command>
 or run it in the foreground.
 To run in another directory, put the cd inside the command: test-lock --agent \"${ACTOR_ID}\" -- bash -c 'cd <dir> && <test command>'"
 fi
@@ -136,7 +136,7 @@ if [[ "$IS_FOREGROUND_TEST_LOCK" == "true" ]]; then
   fi
 
   if [[ "$REST" =~ $CALL_PATTERN ]]; then
-    printf 'REFUSED: you share your team lead'"'"'s session. A foreground call that outlasts its timeout, as a lock wait can, is moved to the background, and only a test-lock run recorded with your own --agent id is then reported to you.\n\nRun it as: test-lock --agent "%s" -- <test command>\nA command that only mentions test-lock and has `--` later on is refused too: split it, or put --agent "%s" -- right after test-lock.\n' "$ACTOR_ID" "$ACTOR_ID" >&2
+    printf 'REFUSED: you share your team lead'"'"'s session. A foreground call that outlasts its timeout, as a lock wait can, is moved to the background, and only a test-lock run recorded with your own --agent id is then reported to you.\n\nRun it as: test-lock --agent "%s" -- <test command>\nThe test lock is for tests only: run anything else without it.\nA command that only mentions test-lock and has `--` later on is refused too: split it, or put --agent "%s" -- right after test-lock.\n' "$ACTOR_ID" "$ACTOR_ID" >&2
     if [[ "$OWN_PREFIX_REMOVED" == "true" ]]; then
       printf 'If the later `test-lock` word with a `--` after it sits in the command a `test-lock --agent "%s" --` prefix of yours records (a path such as hooks/test-lock.test.ts followed by a flag does), run the call in the background with the same prefix.\n' "$ACTOR_ID" >&2
     fi

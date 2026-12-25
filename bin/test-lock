@@ -11,6 +11,9 @@
 # dies, so a killed run never leaves the machine blocked and nothing here has to detect a stale
 # lock. There is no wait limit: some suites run an hour or more on their own.
 #
+# It is for running tests only: a build, voice or video generation, an install, lint, a type check
+# or a dev server behind it makes every other agent's tests wait. It does not check the command.
+#
 # Each state change is printed to stderr the moment it happens, so the agent knows it is waiting and
 # on whom, and does not retry. It tells the board nothing while it waits or runs, apart from the
 # long-run note below. The board learns that a session is waiting from the turn that ended with the
@@ -372,6 +375,9 @@ usage: test-lock -- <command> [args...]
        test-lock --agent <agent id> -- <command> [args...]
        test-lock --agent <agent id> --no-lock -- <command> [args...]   (used by agent-run; not for direct use)
        test-lock status
+
+For running tests only. Never put a build, voice or video generation, an install, lint, a type check or a dev server behind it.
+When tests need a build, build first, then lock only the tests.
 EOF
     exit 2
 }

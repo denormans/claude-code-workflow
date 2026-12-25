@@ -440,7 +440,7 @@ case_usage_errors() {
     TEST_LOCK_ROOT="$dir" "$TEST_LOCK" --beat sess-x -- touch "${dir}/ran" >"${dir}/out" 2>"${dir}/err"
     check "usage: --beat is not an option: exits 2" "2" "$?"
     same_bytes "usage: --beat is not an option: nothing on stdout" /dev/null "${dir}/out"
-    printf 'usage: test-lock -- <command> [args...]\n       test-lock --agent <agent id> -- <command> [args...]\n       test-lock --agent <agent id> --no-lock -- <command> [args...]   (used by agent-run; not for direct use)\n       test-lock status\n' > "${dir}/err.expected"
+    printf 'usage: test-lock -- <command> [args...]\n       test-lock --agent <agent id> -- <command> [args...]\n       test-lock --agent <agent id> --no-lock -- <command> [args...]   (used by agent-run; not for direct use)\n       test-lock status\n\nFor running tests only. Never put a build, voice or video generation, an install, lint, a type check or a dev server behind it.\nWhen tests need a build, build first, then lock only the tests.\n' > "${dir}/err.expected"
     same_bytes "usage: --beat is not an option: prints the usage" "${dir}/err.expected" "${dir}/err"
     check "usage: --beat is not an option: never runs the command" "absent" "$([[ -e "${dir}/ran" ]] && echo present || echo absent)"
     "$TEST_LOCK" pnpm test >/dev/null 2>&1
