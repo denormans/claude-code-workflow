@@ -251,11 +251,10 @@ test('an idle member with a run in progress is busy until the run ends', () => {
 
 test('a lead at rest waits on an idle member’s runs until they end, and on nothing while a member is mid-turn', () => {
   const own = { type: 'shell', label: 'pnpm build' }
-  const waitOn = (...labels: string[]): string =>
-    `session wait --id lead-leaf --tasks ${JSON.stringify([
-      ...labels.map((label) => ({ type: 'shell', label })),
-      own,
-    ])}`
+  const suiteTask = { type: 'shell', label: 'mate: Running the item tests', command: 'pnpm test' }
+  const serverTask = { type: 'shell', label: 'mate: pnpm dev' }
+  const waitOn = (...tasks: object[]): string =>
+    `session wait --id lead-leaf --tasks ${JSON.stringify([...tasks, own])}`
   const saveMember = (status: 'idle' | 'running'): void =>
     writeInProcessTeam(leadId, {
       owner: OWNER,
@@ -266,10 +265,17 @@ test('a lead at rest waits on an idle member’s runs until they end, and on not
   saveMember('idle')
   leadStopped(leadId, [own])
 
-  const suite = startAgentRun(leadId, AGENT, 'pnpm test', child.pid!)
-  assert.equal(backendCalls().at(-1), waitOn('mate: pnpm test'))
+  const suite = startAgentRun(
+    leadId,
+    AGENT,
+    'pnpm test',
+    child.pid!,
+    'test',
+    'Running the item tests'
+  )
+  assert.equal(backendCalls().at(-1), waitOn(suiteTask))
   const server = startAgentRun(leadId, AGENT, 'pnpm dev', child.pid!, 'command')
-  assert.equal(backendCalls().at(-1), waitOn('mate: pnpm test', 'mate: pnpm dev'))
+  assert.equal(backendCalls().at(-1), waitOn(suiteTask, serverTask))
 
   saveMember('running')
   leadStopped(leadId, [own])
@@ -277,7 +283,7 @@ test('a lead at rest waits on an idle member’s runs until they end, and on not
 
   saveMember('idle')
   finishAgentRun(leadId, suite, 0)
-  assert.equal(backendCalls().at(-1), waitOn('mate: pnpm dev'))
+  assert.equal(backendCalls().at(-1), waitOn(serverTask))
   finishAgentRun(leadId, server, 0)
   assert.equal(backendCalls().at(-1), waitOn())
 })

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { isOwnerAlive } from '../dashboard/in-process-team.ts'
 import { updateLeadTeam } from '../dashboard/teammate-turns.ts'
 import { readProcessStart } from '../process-table.ts'
+import { findRunTitle } from './run-titles.ts'
 import {
   atomicWrite,
   readClassified,
@@ -33,6 +34,8 @@ export interface AgentRun {
   runId: string
   agentId: string
   label: string
+  // What `findRunTitle` found for the run when it started, absent when it found nothing.
+  title?: string
   // test-lock's own process, by pid and start time, so a reused pid is never mistaken for it.
   process: { pid: number; startedAt: number }
   // A run with no kind is a test run.
@@ -56,15 +59,17 @@ export type AgentRunFlags = {
 }
 
 /**
- * Records a new run for `agentId` and returns its id. Throws when the start time can't be read or
- * the lock can't be claimed.
+ * Records a new run for `agentId` and returns its id. `title` is what the lead's wait shows in place
+ * of the command, left out when `findRunTitle` found none. Throws when the start time can't be read
+ * or the lock can't be claimed.
  */
 export const startAgentRun = (
   leadId: string,
   agentId: string,
   label: string,
   pid: number,
-  kind: RunKind = 'test'
+  kind: RunKind = 'test',
+  title?: string
 ): string => {
   const startedAt = readProcessStart(pid)
   if (startedAt === null) {
@@ -75,6 +80,7 @@ export const startAgentRun = (
     runId: randomUUID(),
     agentId,
     label: label.length > LABEL_MAX ? `${label.slice(0, LABEL_MAX)}...` : label,
+    title,
     process: { pid, startedAt },
     kind,
   }
@@ -156,8 +162,10 @@ export const runAgentRun = (action: string, flags: AgentRunFlags): void => {
       Number.isInteger(flags.pid) &&
       (flags.kind === undefined || flags.kind === 'test' || flags.kind === 'command')
     ) {
+      const title = findRunTitle(flags.session, flags.agent, flags.label)
+      const pid = flags.pid as number
       process.stdout.write(
-        `${startAgentRun(flags.session, flags.agent, flags.label, flags.pid as number, flags.kind)}\n`
+        `${startAgentRun(flags.session, flags.agent, flags.label, pid, flags.kind, title)}\n`
       )
       return
     }
@@ -284,6 +292,7 @@ const isAgentRun = (value: unknown): value is AgentRun => {
     typeof run.runId === 'string' &&
     typeof run.agentId === 'string' &&
     typeof run.label === 'string' &&
+    (run.title === undefined || typeof run.title === 'string') &&
     typeof proc === 'object' &&
     proc !== null &&
     Number.isInteger(proc.pid) &&

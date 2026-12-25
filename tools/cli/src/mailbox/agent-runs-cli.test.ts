@@ -113,6 +113,44 @@ test('--kind command is recorded, and an unknown kind is refused with exit 2', (
   assert.equal(run?.kind, 'command')
 })
 
+test('a run started after its call’s title was saved carries the title', () => {
+  const stub = join(tmpDir, 'ai-workflow-app')
+  writeFileSync(stub, '#!/usr/bin/env bash\nexit 0\n')
+  chmodSync(stub, 0o755)
+  const command = 'test-lock --agent "aimpl-0123456789abcdef" -- pnpm test'
+
+  const saved = mailbox(
+    ['run-title'],
+    JSON.stringify({
+      session_id: SESSION,
+      agent_id: AGENT,
+      tool_input: { command, description: 'Running the item tests' },
+    })
+  )
+  assert.deepEqual([saved.status, saved.stdout, saved.stderr], [0, '', ''])
+  const started = mailbox([
+    'agent-run',
+    'start',
+    '--session',
+    SESSION,
+    '--agent',
+    AGENT,
+    '--label',
+    'pnpm test',
+    '--pid',
+    String(process.pid),
+  ])
+  assert.equal(started.status, 0)
+  const runId = started.stdout.trim()
+  mailbox(['agent-run', 'finish', '--session', SESSION, '--run', runId, '--exit', '0'])
+
+  const [run] = JSON.parse(mailbox(['agent-runs', '--session', SESSION]).stdout) as Record<
+    string,
+    unknown
+  >[]
+  assert.deepEqual([run?.title, run?.label], ['Running the item tests', 'pnpm test'])
+})
+
 test('a start without an agent is refused with exit 2', () => {
   const refused = mailbox([
     'agent-run',
@@ -131,11 +169,17 @@ test('a start without an agent is refused with exit 2', () => {
 // A write can wait 30 s for the lead lock, so the timeout is twice that.
 const MAILBOX_TIMEOUT_MS = 60_000
 
-const mailbox = (args: string[]) => {
+const mailbox = (args: string[], input?: string) => {
   const result = spawnSync(MAILBOX, args, {
+    input,
     encoding: 'utf8',
     timeout: MAILBOX_TIMEOUT_MS,
-    env: { ...process.env, HOME: homeDir, AI_WORKFLOW_APP_BIN: join(tmpDir, 'ai-workflow-app') },
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      AI_WORKFLOW_APP_BIN: join(tmpDir, 'ai-workflow-app'),
+      NODE_NO_WARNINGS: '1',
+    },
   })
   assert.equal(
     result.error,

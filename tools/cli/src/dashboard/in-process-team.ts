@@ -168,7 +168,7 @@ export const busyInProcessLabels = (leadId: string): string[] => {
 export interface InProcessActivity {
   isMidTurn: boolean
   // Each member's runs in progress, by the member's name. Empty while a member is mid-turn.
-  runs: { name: string; label: string }[]
+  runs: { name: string; label: string; title?: string }[]
 }
 
 /**
@@ -190,7 +190,7 @@ export const inProcessActivity = (leadId: string): InProcessActivity => {
   const runs = runningAgentRuns(leadId).flatMap((run) => {
     const name = names.get(run.agentId)
 
-    return name === undefined ? [] : [{ name, label: run.label }]
+    return name === undefined ? [] : [{ name, label: run.label, title: run.title }]
   })
 
   return { isMidTurn: false, runs }

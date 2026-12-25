@@ -13,6 +13,7 @@ import {
   withdrawBoardItem,
 } from '../mailbox/failed-turn.ts'
 import { runStopGate } from '../mailbox/stop-gate.ts'
+import { runSaveRunTitle } from '../mailbox/run-titles.ts'
 import { runTeammates } from '../mailbox/teammate-deaths.ts'
 import { runRecordTeammateSettings, runTeammateMode } from '../mailbox/teammate-mode.ts'
 
@@ -262,10 +263,22 @@ const parseInstant = (value: string): string => {
   return value
 }
 
+const runTitleCommand = buildCommand({
+  docs: {
+    brief:
+      'Save a Bash call, with its description if any, for the test-lock or agent-run it starts, from the PreToolUse payload on stdin; called by hooks/run-title.sh',
+  },
+  parameters: { flags: {}, positional: { kind: 'tuple', parameters: [] } },
+  func() {
+    runSaveRunTitle(readFileSync(0, 'utf8'))
+  },
+})
+
 export const mailboxRoutes = buildRouteMap({
   routes: {
     'agent-run': agentRunCommand,
     'agent-runs': agentRunsCommand,
+    'run-title': runTitleCommand,
     check: checkCommand,
     'stop-gate': stopGateCommand,
     teammates: teammatesCommand,

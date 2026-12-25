@@ -8,7 +8,7 @@ import {
 } from '../workflow-store/store.ts'
 // This module and background-wait.ts import each other, but every cross-reference is used inside a
 // function, never while a module loads, so evaluation order doesn't matter.
-import { teammateTask, type BackgroundTask } from './background-wait.ts'
+import { teammateTask, toBackgroundTask, type BackgroundTask } from './background-wait.ts'
 import { busyInProcessLabels, inProcessActivity } from './in-process-team.ts'
 import type { TeammateIdentity } from './lead.ts'
 import {
@@ -513,7 +513,9 @@ const teamActivity = (leadId: string, turns: Record<string, TeammateTurn>): Team
       ...paneTurns.flatMap((turn) =>
         (turn.tasks ?? []).map((task) => teammateTask(turn.label, task))
       ),
-      ...inProcess.runs.map((run) => teammateTask(run.name, { type: 'shell', label: run.label })),
+      ...inProcess.runs.map((run) =>
+        teammateTask(run.name, toBackgroundTask('shell', run.title ?? run.label, run.label))
+      ),
     ],
   }
 }

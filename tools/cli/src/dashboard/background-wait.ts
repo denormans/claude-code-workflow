@@ -9,9 +9,12 @@ import { setRequestedExitCode } from '../runtime-exit-code.ts'
 export interface BackgroundTask {
   type: string
   label: string
+  // Left out when there is no command, or when the label already is the command.
+  command?: string
 }
 
 const LABEL_MAX = 120
+const COMMAND_MAX = 500
 const TEAMMATE_TYPE = 'teammate'
 const WATCHED_PR_TASK_TYPE = 'pr-monitor'
 // A call to either recorder with --agent: by bare name or path, quoted or not, behind a prefix such
@@ -24,6 +27,7 @@ const WATCHED_PR_TASK_TYPE = 'pr-monitor'
 const TEAMMATE_RUN =
   /(?:^|[^A-Za-z0-9_.-])(?:test-lock|agent-run)["']?(?:\s|\\\n)+--agent(?:\s|\\\n)/
 const LABEL_FIELDS = ['command', 'tool', 'name', 'description'] as const
+const DESCRIBED_LABEL_FIELDS = ['description', 'command', 'tool', 'name'] as const
 const SUBAGENT_LABEL_FIELDS = ['description', 'agent_type'] as const
 
 /**
@@ -88,11 +92,13 @@ export const readStdin = (): string => readFileSync(0, 'utf8')
 /**
  * Maps the Stop payload's `background_tasks` to board tasks, leaving teammates out: the engine
  * reports an idle teammate as running, so a teammate entry cannot tell a busy teammate from an idle
- * one. The label is the most specific text the engine gives for the task type, falling back to its
- * description and then the type itself (a subagent's is its description, then its agent type), and
- * is clipped so a long command cannot flood the card. A payload with no list, or entries that are
- * not objects, yields no tasks: the engine's contract may grow, and an unknown shape must read as
- * "not waiting" rather than fail the stop.
+ * one. The label of a shell task or a Monitor is its description, the words the agent gave for it,
+ * and its command goes in `command`; with no description the label is the command. Any other task's
+ * label is the most specific text the engine gives for its type, falling back to its description
+ * and then the type itself (a subagent's is its description, then its agent type). Both are clipped
+ * so a long command cannot flood the card. A payload with no list, or entries that are not objects,
+ * yields no tasks: the engine's contract may grow, and an unknown shape must read as "not waiting"
+ * rather than fail the stop.
  */
 export const backgroundTasksFromStopPayload = (payload: unknown): BackgroundTask[] => {
   if (!isObject(payload) || !Array.isArray(payload.background_tasks)) {
@@ -104,22 +110,23 @@ export const backgroundTasksFromStopPayload = (payload: unknown): BackgroundTask
     .filter((task) => task.type !== TEAMMATE_TYPE)
     .map((task) => {
       const type = typeof task.type === 'string' && task.type !== '' ? task.type : 'task'
-      return { type, label: clip(firstLabel(task) ?? type) }
+      return toBackgroundTask(
+        type,
+        firstText(task, labelFields(task.type)) ?? type,
+        firstText(task, ['command'])
+      )
     })
 }
 
 /**
  * The PRs this session watches that owe the user no item, as board tasks: such a PR is a wait the
- * wake mod answers, so a session parked on one is waiting on it, not idle. The label is the PR's
- * own `owner/repo#N`.
+ * wake mod answers, so a session parked on one is waiting on it, not idle. The label names the PR
+ * as `owner/repo#N`.
  */
 export const watchedPrTasks = (rawSessionId: string): BackgroundTask[] =>
   loadWatchedFor(rawSessionId)
     .filter(({ owedItem }) => owedItem === null)
-    .map((pr) => ({
-      type: WATCHED_PR_TASK_TYPE,
-      label: clip(`${pr.repo}#${pr.prNumber}`),
-    }))
+    .map((pr) => toBackgroundTask(WATCHED_PR_TASK_TYPE, `Watching ${pr.repo}#${pr.prNumber}`))
 
 // The payload without the shell tasks whose raw command is a teammate's recorded run, tested before
 // any label is clipped to LABEL_MAX.
@@ -137,15 +144,43 @@ const withoutTeammateRuns = (payload: unknown): unknown => {
   }
 }
 
-/** A teammate's background task as its lead's card shows it: the teammate's name, then the task. */
-export const teammateTask = (name: string, task: BackgroundTask): BackgroundTask => ({
-  type: task.type,
-  label: clip(`${name}: ${task.label}`),
-})
+/**
+ * A teammate's background task as its lead's card shows it: the teammate's name, then the task. A
+ * shell task with no `command` has its whole command as its label, so when the name pushes that past
+ * the clip the command is carried apart.
+ */
+export const teammateTask = (name: string, task: BackgroundTask): BackgroundTask => {
+  const text = `${name}: ${task.label}`
+  const label = clip(text, LABEL_MAX)
 
-const firstLabel = (task: Record<string, unknown>): string | undefined => {
-  const fields = task.type === 'subagent' ? SUBAGENT_LABEL_FIELDS : LABEL_FIELDS
+  if (task.type === 'shell' && task.command === undefined && label !== text) {
+    return { type: task.type, label, command: task.label }
+  }
 
+  return { ...task, label }
+}
+
+/** A task in the board's shape, both texts clipped, without a command the label already gives in full. */
+export const toBackgroundTask = (type: string, text: string, command?: string): BackgroundTask => {
+  const label = clip(text, LABEL_MAX)
+
+  return command === undefined || command === label
+    ? { type, label }
+    : { type, label, command: clip(command, COMMAND_MAX) }
+}
+
+const labelFields = (type: unknown): readonly string[] => {
+  if (type === 'subagent') {
+    return SUBAGENT_LABEL_FIELDS
+  }
+
+  return type === 'shell' || type === 'monitor' ? DESCRIBED_LABEL_FIELDS : LABEL_FIELDS
+}
+
+const firstText = (
+  task: Record<string, unknown>,
+  fields: readonly string[]
+): string | undefined => {
   for (const field of fields) {
     const value = task[field]
     if (typeof value === 'string' && value.trim() !== '') {
@@ -156,10 +191,10 @@ const firstLabel = (task: Record<string, unknown>): string | undefined => {
   return undefined
 }
 
-const clip = (text: string): string => {
+const clip = (text: string, max: number): string => {
   const characters = Array.from(text)
 
-  return characters.length > LABEL_MAX ? `${characters.slice(0, LABEL_MAX - 1).join('')}…` : text
+  return characters.length > max ? `${characters.slice(0, max - 1).join('')}…` : text
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>

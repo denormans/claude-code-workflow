@@ -6,7 +6,12 @@ import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-import { backgroundTasksFromStopPayload, runWait, watchedPrTasks } from './background-wait.ts'
+import {
+  backgroundTasksFromStopPayload,
+  runWait,
+  teammateTask,
+  watchedPrTasks,
+} from './background-wait.ts'
 import { cleanBaseline, recordSelfReady, saveState, watchPr } from '../pr-monitor/state.ts'
 import { upsertRegistryNode } from './registry.ts'
 import { teammateTurnStarted } from './teammate-turns.ts'
@@ -95,25 +100,35 @@ test('maps each background task to a type and its most specific label', () => {
         },
         { id: 'e', type: 'other', status: 'running', description: 'Something else' },
         { id: 'f', type: 'subagent', status: 'running', description: '', agent_type: 'researcher' },
+        { id: 'g', type: 'shell', status: 'running', description: '  ', command: 'pnpm build' },
+        {
+          id: 'h',
+          type: 'monitor',
+          status: 'running',
+          description: 'Watch the log',
+          command: 'tail -f x.log',
+        },
       ],
     }),
     [
-      { type: 'shell', label: 'pnpm test' },
+      { type: 'shell', label: 'Run tests', command: 'pnpm test' },
       { type: 'subagent', label: 'Look things up' },
-      { type: 'monitor', label: 'ci-watch' },
+      { type: 'monitor', label: 'Watch CI' },
       { type: 'workflow', label: 'review-changes' },
       { type: 'other', label: 'Something else' },
       { type: 'subagent', label: 'researcher' },
+      { type: 'shell', label: 'pnpm build' },
+      { type: 'monitor', label: 'Watch the log', command: 'tail -f x.log' },
     ]
   )
 })
 
 test('clips a long label', () => {
   const [task] = backgroundTasksFromStopPayload({
-    background_tasks: [{ type: 'shell', command: 'x'.repeat(500) }],
+    background_tasks: [{ type: 'shell', command: 'x'.repeat(600) }],
   })
-  assert.equal(task?.label.length, 120)
-  assert.ok(task?.label.endsWith('…'))
+  assert.equal(task?.label, `${'x'.repeat(119)}…`)
+  assert.equal(task?.command, `${'x'.repeat(499)}…`)
 })
 
 test('clipping never leaves half a surrogate pair', () => {
@@ -121,6 +136,22 @@ test('clipping never leaves half a surrogate pair', () => {
     background_tasks: [{ type: 'shell', command: `${'x'.repeat(118)}😀${'y'.repeat(10)}` }],
   })
   assert.equal(task?.label, `${'x'.repeat(118)}😀…`)
+})
+
+test('a teammate’s command that its name pushes past the clip is carried whole', () => {
+  const command = 'x'.repeat(115)
+  const description = 'y'.repeat(115)
+  const tasks = backgroundTasksFromStopPayload({
+    background_tasks: [
+      { type: 'shell', command },
+      { type: 'subagent', description },
+    ],
+  }).map((task) => teammateTask('impl-506-plugin', task))
+
+  assert.deepEqual(tasks, [
+    { type: 'shell', label: `impl-506-plugin: ${'x'.repeat(102)}…`, command },
+    { type: 'subagent', label: `impl-506-plugin: ${'y'.repeat(102)}…` },
+  ])
 })
 
 test('a payload with no list, or a malformed one, yields no tasks', () => {
@@ -221,8 +252,8 @@ test('watchedPrTasks names each watched PR', () => {
   watchPr('3', 'a/b')
 
   assert.deepEqual(watchedPrTasks(rawId), [
-    { type: 'pr-monitor', label: 'a/b#3' },
-    { type: 'pr-monitor', label: 'a/b#7' },
+    { type: 'pr-monitor', label: 'Watching a/b#3' },
+    { type: 'pr-monitor', label: 'Watching a/b#7' },
   ])
 })
 
@@ -240,7 +271,7 @@ test('runWait records a watched PR as a task beside the payload’s tasks', () =
   )
 
   assert.deepEqual(readCalls(), [
-    'session wait --id leaf-1 --tasks [{"type":"shell","label":"pnpm test"},{"type":"pr-monitor","label":"a/b#7"}]',
+    'session wait --id leaf-1 --tasks [{"type":"shell","label":"pnpm test"},{"type":"pr-monitor","label":"Watching a/b#7"}]',
   ])
 })
 
@@ -260,8 +291,8 @@ test('runWait leaves a watched PR that owes the user an item out of the wait', (
   runWait(undefined, JSON.stringify({ background_tasks: [] }))
 
   assert.deepEqual(readCalls(), [
-    'session wait --id leaf-1 --tasks [{"type":"pr-monitor","label":"a/b#3"}]',
-    'session wait --id leaf-1 --tasks [{"type":"pr-monitor","label":"a/b#3"},{"type":"pr-monitor","label":"a/b#7"}]',
+    'session wait --id leaf-1 --tasks [{"type":"pr-monitor","label":"Watching a/b#3"}]',
+    'session wait --id leaf-1 --tasks [{"type":"pr-monitor","label":"Watching a/b#3"},{"type":"pr-monitor","label":"Watching a/b#7"}]',
   ])
 })
 
@@ -275,6 +306,19 @@ test('records the tasks on the session’s own leaf', () => {
     'session wait --id leaf-1 --tasks [{"type":"shell","label":"pnpm test"}]',
   ])
   assert.equal(getRequestedExitCode(), 0)
+})
+
+test('a described background command is recorded with its title and its command', () => {
+  process.env.AI_WORKFLOW_APP_BIN = writeLoggingStub(0)
+  runWait(
+    undefined,
+    JSON.stringify({
+      background_tasks: [{ type: 'shell', description: 'Run tests', command: 'pnpm test' }],
+    })
+  )
+  assert.deepEqual(readCalls(), [
+    'session wait --id leaf-1 --tasks [{"type":"shell","label":"Run tests","command":"pnpm test"}]',
+  ])
 })
 
 test('an empty list clears, and so does --clear', () => {
