@@ -35,6 +35,12 @@ import { runTurnEnd, runTurnStart } from '../dashboard/turn-outcome.ts'
 import { runReadAnswers, runReadComments } from '../dashboard/read.ts'
 import { runStatus } from '../dashboard/status.ts'
 import { runRepair } from '../dashboard/repair.ts'
+import {
+  runTestRunFinish,
+  runTestRunJoin,
+  runTestRunSeen,
+  runTestRunStart,
+} from '../dashboard/test-run.ts'
 
 const sessionFlag = {
   kind: 'parsed' as const,
@@ -547,6 +553,138 @@ const linkRoutes = buildRouteMap({
   docs: { brief: 'Manage dashboard session links' },
 })
 
+const testRunJoinCommand = buildCommand({
+  docs: { brief: 'Put a test run in the line, on this session’s board node or its lead’s' },
+  parameters: {
+    flags: {
+      run: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'Key that names this run',
+        optional: false,
+      },
+      command: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'The command the run runs',
+        optional: false,
+      },
+      'joined-at': {
+        kind: 'parsed',
+        parse: String,
+        brief: 'When the run joined the line (ISO 8601)',
+        optional: false,
+      },
+      'started-at': {
+        kind: 'parsed',
+        parse: String,
+        brief: 'When it got the lock, for a run that already has it',
+        optional: true,
+      },
+      agent: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'Agent id of the in-process teammate whose run it is',
+        optional: true,
+      },
+      'run-pid': {
+        kind: 'parsed',
+        parse: Number,
+        brief: 'Pid of the test-lock that runs it, where a lead lookup starts',
+        optional: true,
+      },
+    },
+    positional: { kind: 'tuple', parameters: [] },
+  },
+  func(flags: {
+    run: string
+    command: string
+    'joined-at': string
+    'started-at'?: string
+    agent?: string
+    'run-pid'?: number
+  }) {
+    runTestRunJoin({
+      run: flags.run,
+      command: flags.command,
+      joinedAt: flags['joined-at'],
+      startedAt: flags['started-at'],
+      agent: flags.agent,
+      runPid: flags['run-pid'],
+    })
+  },
+})
+
+const testRunStartCommand = buildCommand({
+  docs: { brief: 'Record that a test run got the lock' },
+  parameters: {
+    flags: {
+      run: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'Key that names this run',
+        optional: false,
+      },
+      'started-at': {
+        kind: 'parsed',
+        parse: String,
+        brief: 'When the run got the lock (ISO 8601)',
+        optional: false,
+      },
+    },
+    positional: { kind: 'tuple', parameters: [] },
+  },
+  func(flags: { run: string; 'started-at': string }) {
+    runTestRunStart(flags.run, flags['started-at'])
+  },
+})
+
+const testRunSeenCommand = buildCommand({
+  docs: { brief: 'Record that a test run is still there' },
+  parameters: {
+    flags: {
+      run: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'Key that names this run',
+        optional: false,
+      },
+    },
+    positional: { kind: 'tuple', parameters: [] },
+  },
+  func(flags: { run: string }) {
+    runTestRunSeen(flags.run)
+  },
+})
+
+const testRunFinishCommand = buildCommand({
+  docs: { brief: 'Take a test run that ended off the line' },
+  parameters: {
+    flags: {
+      run: {
+        kind: 'parsed',
+        parse: String,
+        brief: 'Key that names this run',
+        optional: false,
+      },
+    },
+    positional: { kind: 'tuple', parameters: [] },
+  },
+  func(flags: { run: string }) {
+    runTestRunFinish(flags.run)
+  },
+})
+
+const testRunRoutes = buildRouteMap({
+  routes: {
+    join: testRunJoinCommand,
+    start: testRunStartCommand,
+    seen: testRunSeenCommand,
+    finish: testRunFinishCommand,
+  },
+  docs: { brief: 'Record a test run that uses the test lock; called by bin/test-lock' },
+})
+
 const itemAddCommand = buildCommand({
   docs: {
     brief:
@@ -908,6 +1046,7 @@ export const dashboardRoutes = buildRouteMap({
   routes: {
     session: sessionRoutes,
     link: linkRoutes,
+    'test-run': testRunRoutes,
     item: itemRoutes,
     answers: answersCommand,
     comments: commentsCommand,

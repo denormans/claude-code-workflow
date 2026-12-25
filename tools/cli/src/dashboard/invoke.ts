@@ -12,17 +12,30 @@ import { tryResolveRawSessionId } from './session-id.ts'
 // storeRoot()'s own anchor, so it introduces no new concept.
 
 // Resolve the external ai-workflow-app binary: explicit env var, else PATH. null = unavailable.
-export const resolveDashboardBin = (): string | null => {
+export const resolveDashboardBin = (): string | null => lookUpDashboardBin().bin
+
+export interface DashboardLookup {
+  bin: string | null
+  // The PATH search did not run to an end, so a null `bin` does not say the app is missing.
+  hasFailed: boolean
+}
+
+export const lookUpDashboardBin = (): DashboardLookup => {
   const explicit = process.env.AI_WORKFLOW_APP_BIN
-  if (explicit) return existsSync(explicit) ? explicit : null
+  if (explicit) {
+    return { bin: existsSync(explicit) ? explicit : null, hasFailed: false }
+  }
+
   const probe = spawnSync('command', ['-v', 'ai-workflow-app'], {
     encoding: 'utf8',
     shell: true,
     timeout: 2000,
     cwd: homedir(),
   })
+
   const found = probe.stdout?.trim()
-  return found ? found : null
+
+  return { bin: found ? found : null, hasFailed: probe.error !== undefined }
 }
 
 // Longer than the 60 s the board app follows one workflow run of a hosted write, so for a write that
@@ -160,14 +173,20 @@ export interface DashboardInvocation {
 
 export const invokeDashboardRaw = (args: string[]): DashboardInvocation | null => {
   const bin = resolveDashboardBin()
-  if (!bin) return null
+
+  return bin ? invokeDashboardRawBin(bin, args) : null
+}
+
+export const invokeDashboardRawBin = (bin: string, args: string[]): DashboardInvocation => {
   const timeout = invokeTimeoutMs()
+
   const result = spawnSync(bin, args, {
     encoding: 'utf8',
     timeout,
     cwd: homedir(),
     env: childEnv(),
   })
+
   return {
     stdout: result.stdout ?? '',
     status: result.status,

@@ -15,9 +15,10 @@
 # or a dev server behind it makes every other agent's tests wait. It does not check the command.
 #
 # Each state change is printed to stderr the moment it happens, so the agent knows it is waiting and
-# on whom, and does not retry. It tells the board nothing while it waits or runs, apart from the
-# long-run note below. The board learns that a session is waiting from the turn that ended with the
-# run in progress.
+# on whom, and does not retry. When CLAUDE_CODE_SESSION_ID is set, a watcher beside the run shows it
+# in the test line on its session's board, from about two seconds in until it ends. A board that is
+# missing, slow, signed out or too old changes nothing about the run. Runs inside a run that already
+# holds the lock, runs without the lock and agent-run's are not shown.
 #
 # --agent is for an in-process teammate, which shares its lead's session and is not woken when a
 # background command ends (FLOW-485). With it, the run is recorded in the lead's session store when
@@ -53,6 +54,15 @@ LOCK_FILE="${LOCK_DIR}/lock"
 HOLDER_FILE="${LOCK_DIR}/holder"
 LONG_SECONDS="${TEST_LOCK_LONG_SECONDS-3600}"
 LONG_POLL_SECONDS=2
+# The board watcher's waits: before its first call, between its signals that the run is still there
+# (TEST_LOCK_SEEN_SECONDS is for this script's own tests), and before it retries a failed call. A
+# TEST_LOCK_SEEN_SECONDS that is not a whole number from 1 to 9999999 is ignored.
+BOARD_QUIET_SECONDS=2
+BOARD_SEEN_SECONDS="${TEST_LOCK_SEEN_SECONDS:-}"
+[[ "$BOARD_SEEN_SECONDS" =~ ^[1-9][0-9]{0,6}$ ]] || BOARD_SEEN_SECONDS=300
+BOARD_RETRY_SECONDS=30
+BOARD_FINISH_RETRY_SECONDS=10
+BOARD_FINISH_LIMIT_SECONDS=120
 DASHBOARD="${TEST_LOCK_DASHBOARD:-${SCRIPT_DIR}/dashboard}"
 MAILBOX="${TEST_LOCK_MAILBOX:-${SCRIPT_DIR}/mailbox}"
 AGENT_ID=""
@@ -60,6 +70,7 @@ RUN_ID=""
 RUN_KIND=test
 CHILD_PID=""
 LONG_PID=""
+BOARD_PIPE=""
 
 main() {
     case "${1:-}" in
@@ -111,20 +122,24 @@ run_locked() {
 
     trap stop_long_watch EXIT
     start_agent_run "$*"
+    start_board_watch "$*"
 
     waited_from="$(date +%s)"
     if lock_now "$locker"; then
         say "lock free — running"
         record_holder "$*"
         holding=1
+        tell_board_watch "$(utc_now)"
     else
         say "waiting — held by $(holder_description)"
         if lock_wait "$locker"; then
             say "acquired after $(duration_since "$waited_from") — running"
             record_holder "$*"
             holding=1
+            tell_board_watch "$(utc_now)"
         else
             say "could not take the lock — running unlocked"
+            tell_board_watch unlocked
         fi
     fi
 
@@ -155,16 +170,17 @@ print_status() {
 }
 
 # The command does not inherit fd 9: a worker that outlives the run must not keep the lock held
-# after test-lock is gone. It stays in test-lock's process group, so a kill sent to the group
+# after test-lock is gone. Nor fd 8, the board watcher's pipe: the watcher takes its closing as the
+# end of the run. It stays in test-lock's process group, so a kill sent to the group
 # reaches it directly; a signal sent only to test-lock is forwarded to it. A background job starts
 # with SIGINT and SIGQUIT ignored; perl restores them before exec, on bash 3.2 and 5 alike, and
 # exits 127 or 126 as the shell does when the command cannot be run.
 run_command() {
     local rc
     if command -v perl >/dev/null 2>&1; then
-        perl -e '$SIG{INT}=$SIG{QUIT}="DEFAULT"; exec {$ARGV[0]} @ARGV; print STDERR "test-lock: cannot run $ARGV[0]: $!\n"; exit($!{ENOENT} ? 127 : 126)' "$@" 9>&- <&0 &
+        perl -e '$SIG{INT}=$SIG{QUIT}="DEFAULT"; exec {$ARGV[0]} @ARGV; print STDERR "test-lock: cannot run $ARGV[0]: $!\n"; exit($!{ENOENT} ? 127 : 126)' "$@" 8>&- 9>&- <&0 &
     else
-        "$@" 9>&- <&0 &
+        "$@" 8>&- 9>&- <&0 &
     fi
     CHILD_PID=$!
     trap 'forward_signal TERM' TERM
@@ -199,7 +215,7 @@ start_agent_run() {
         return 0
     fi
     if ! RUN_ID="$("$MAILBOX" agent-run start --session "$CLAUDE_CODE_SESSION_ID" --agent "$AGENT_ID" \
-        --label "$1" --kind "$RUN_KIND" --pid "$$" 2>/dev/null)" || [[ -z "$RUN_ID" ]]; then
+        --label "$1" --kind "$RUN_KIND" --pid "$$" 2>/dev/null 8>&-)" || [[ -z "$RUN_ID" ]]; then
         RUN_ID=""
         say "could not record this run — running unrecorded, so nothing will tell you when this ends"
     fi
@@ -208,7 +224,7 @@ start_agent_run() {
 finish_agent_run_record() {
     [[ -n "$RUN_ID" ]] || return 0
     if ! "$MAILBOX" agent-run finish --session "$CLAUDE_CODE_SESSION_ID" --run "$RUN_ID" --exit "$1" \
-        >/dev/null 2>&1; then
+        >/dev/null 2>&1 8>&-; then
         say "could not record the exit code — this run will be reported as lost"
     fi
 }
@@ -228,7 +244,7 @@ stop_long_watch() {
 }
 
 start_long_watch() {
-    long_watch "$1" "$$" "$2" 9>&- &
+    long_watch "$1" "$$" "$2" 8>&- 9>&- &
     LONG_PID=$!
 }
 
@@ -266,6 +282,151 @@ long_watch() {
     exit 0
 }
 
+# Starts the watcher that shows this run in the test line on its session's board. It is never waited
+# for. A subshell starts it and exits at once, so no chain of parents leads from it back to this
+# script, and a stop that kills every descendant of a background command misses it. `set -m` gives it
+# its own process group, so a kill sent to the run's group misses it too. Either way it is left to say
+# that the run is over. Its standard descriptors go to the pipe and /dev/null, and it closes 3 to 9,
+# so it keeps open neither the lock nor what a caller reads on descriptors 0 to 9. Descriptor 8 holds
+# open the pipe it listens on: the run's command, the lock command, the long watch and the CLI calls
+# each close it, so the pipe closes when this script ends, a SIGKILL included.
+start_board_watch() {
+    [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]] || return 0
+
+    local key pipe joined_at
+    key="${CLAUDE_CODE_SESSION_ID}-$$-$(date +%s)"
+    pipe="${LOCK_DIR}/board-${key}"
+    joined_at="$(utc_now)"
+
+    mkfifo "$pipe" 2>/dev/null || return 0
+    if ! { exec 8<>"$pipe" 7<"$pipe"; } 2>/dev/null; then
+        rm -f "$pipe"
+        return 0
+    fi
+    rm -f "$pipe"
+    BOARD_PIPE=1
+
+    (
+        set -m
+        board_watch "$key" "$1" "$joined_at" <&7 >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7<&- 8>&- 9>&- &
+    )
+    exec 7<&-
+}
+
+# Tells the board watcher when the run got the lock, or `unlocked` when it runs without it.
+tell_board_watch() {
+    [[ -z "$BOARD_PIPE" ]] || printf '%s\n' "$1" >&8
+}
+
+# One board call at a time, so the board sees a run's changes in order. A run over within a second is
+# never sent; one over later in the quiet wait may be, and is then finished. A `start` or `seen` that
+# fails goes back to `join`, since the board may have dropped the run while this computer slept. Every
+# call is safe to repeat: `join` changes nothing on a run the board still has. A run that lost its
+# lock to an error leaves the line, since it no longer waits for one.
+board_watch() {
+    local key="$1" command="$2" joined_at="$3"
+    local started="" told_started="" joined="" sent="" line rc wait
+    local due=$((SECONDS + BOARD_QUIET_SECONDS))
+
+    while :; do
+        wait=$((due - SECONDS))
+        if ((wait > 0)); then
+            line=still-waiting
+            read -r -t "$wait" line
+            rc=$?
+
+            if ((rc == 0)); then
+                [[ "$line" != unlocked ]] || break
+                started="$line"
+                [[ -z "$joined" ]] || due=$SECONDS
+                continue
+            fi
+
+            # A timed-out read has a status over 128, or on bash 3.2 leaves `line` as it was. A closed
+            # pipe does neither.
+            ((rc > 128)) || [[ "$line" == still-waiting ]] || break
+        fi
+
+        due=$((SECONDS + BOARD_SEEN_SECONDS))
+        if [[ -z "$joined" ]]; then
+            if join_board_line; then
+                joined=1
+            else
+                due=$((SECONDS + BOARD_RETRY_SECONDS))
+            fi
+        elif [[ -n "$started" && -z "$told_started" ]]; then
+            if board_call start --run "$key" --started-at "$started"; then
+                told_started=1
+            else
+                joined=""
+                due=$((SECONDS + BOARD_RETRY_SECONDS))
+            fi
+        elif ! board_call seen --run "$key"; then
+            joined="" told_started=""
+            due=$((SECONDS + BOARD_RETRY_SECONDS))
+        fi
+    done
+
+    [[ -n "$sent" ]] || exit 0
+    finish_board_run
+}
+
+# Uses board_watch's variables. Only a first join carries the start time: a later one may find the
+# run already recorded and change nothing, so it is followed at once by a `start`, or by a `seen` for
+# a run still waiting. `$$` is test-lock's own pid, also in the watcher: a lead lookup starts there,
+# since no chain of parents leads from the watcher into the session.
+join_board_line() {
+    local args=(--run "$key" --joined-at "$joined_at" --run-pid "$$")
+    # A value that holds a line break must be a token of its own.
+    if [[ "$command" == *[$'\n\r']* ]]; then
+        args+=(--command "$command")
+    else
+        args+=("--command=${command}")
+    fi
+    [[ -z "$AGENT_ID" ]] || args+=(--agent "$AGENT_ID")
+
+    if [[ -n "$sent" ]]; then
+        due=$SECONDS
+        board_call join "${args[@]}"
+        return
+    fi
+
+    sent=1
+    if [[ -z "$started" ]]; then
+        board_call join "${args[@]}"
+        return
+    fi
+
+    board_call join "${args[@]}" --started-at "$started" && told_started=1
+}
+
+# Uses board_watch's `key`. A run whose finish never lands leaves the board when it stops being seen.
+finish_board_run() {
+    local deadline=$((SECONDS + BOARD_FINISH_LIMIT_SECONDS))
+
+    until board_call finish --run "$key"; do
+        ((SECONDS + BOARD_FINISH_RETRY_SECONDS < deadline)) || exit 0
+        sleep "$BOARD_FINISH_RETRY_SECONDS"
+    done
+
+    exit 0
+}
+
+# Exit 3 is `dashboard test-run` saying that no board will ever take this run, so the watcher ends.
+board_call() {
+    local rc
+
+    "$DASHBOARD" test-run "$@" </dev/null
+    rc=$?
+
+    ((rc != 3)) || exit 0
+    return "$rc"
+}
+
+utc_now() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
 truncate_text() {
     if ((${#1} > $2)); then
         printf '%s...' "${1:0:$2}"
@@ -295,14 +456,14 @@ find_locker() {
 
 lock_now() {
     case "$1" in
-        flock) flock -n 9 ;;
-        lockf) /usr/bin/lockf -s -t 0 9 ;;
+        flock) flock -n 9 8>&- ;;
+        lockf) /usr/bin/lockf -s -t 0 9 8>&- ;;
     esac
 }
 
 lock_wait() {
     case "$1" in
-        flock) flock 9 ;;
+        flock) flock 9 8>&- ;;
         lockf) lockf_wait ;;
     esac
 }
@@ -312,7 +473,7 @@ lock_wait() {
 # it once python3 exits. A python3 that is missing or cannot run falls back to lockf's wait, which
 # still works, only wastefully.
 lockf_wait() {
-    python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 2>/dev/null || /usr/bin/lockf -s 9
+    python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 2>/dev/null 8>&- || /usr/bin/lockf -s 9 8>&-
 }
 
 # Display only — the kernel lock is the sole authority on who holds it.

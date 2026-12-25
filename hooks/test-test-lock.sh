@@ -13,7 +13,7 @@
 # cmp, so a missing or extra trailing newline fails.
 
 set -uo pipefail
-unset TEST_LOCK_HELD CLAUDE_CODE_SESSION_ID TEST_LOCK_ROOT TEST_LOCK_LONG_SECONDS TEST_LOCK_DASHBOARD TEST_LOCK_MAILBOX
+unset TEST_LOCK_HELD CLAUDE_CODE_SESSION_ID TEST_LOCK_ROOT TEST_LOCK_LONG_SECONDS TEST_LOCK_DASHBOARD TEST_LOCK_MAILBOX TEST_LOCK_SEEN_SECONDS
 
 TEST_LOCK="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/bin/test-lock"
 AGENT_RUN="$(dirname "$TEST_LOCK")/agent-run"
@@ -21,9 +21,18 @@ TMP_ROOT="$(mktemp -d)"
 LOCK_DIR_NAME="claude-agent-tests-$(id -u)"
 PASS=0
 FAIL=0
+# A command that runs until the file it is given exists.
+UNTIL_FILE='while [ ! -e "$1" ]; do sleep 0.1; done'
 
 main() {
     trap cleanup EXIT
+
+    # A run with a session id starts a watcher that calls the board. A case with no stub of its own
+    # gets this one, which says there is no board, so none reaches a real one.
+    printf '#!/usr/bin/env bash\nexit 3\n' > "${TMP_ROOT}/no-board"
+    chmod +x "${TMP_ROOT}/no-board"
+    export TEST_LOCK_DASHBOARD="${TMP_ROOT}/no-board"
+
     case_free_lock_runs_the_command
     case_second_run_waits_for_the_first
     case_waiting_run_uses_no_cpu
@@ -57,6 +66,24 @@ main() {
     case_agent_run_start_refused_runs_unrecorded
     case_agent_with_a_bad_id_is_refused
     case_run_without_agent_records_nothing
+    case_board_follows_a_waiting_run
+    case_board_joins_a_run_that_has_the_lock
+    case_board_never_sees_a_short_run
+    case_board_finishes_a_killed_run
+    case_slow_board_does_not_keep_the_lock
+    case_slow_board_does_not_keep_the_output_open
+    case_no_board_stops_the_watcher
+    case_failed_finish_is_sent_again
+    case_failed_seen_joins_again
+    case_runs_that_never_queue_are_not_shown
+    case_run_that_loses_its_wait_leaves_the_line
+    case_board_gets_the_agent_and_a_command_of_two_lines
+    case_bad_seen_setting_is_ignored
+    case_clock_set_back_keeps_the_run_in_line
+    case_board_puts_a_pane_teammates_run_on_its_leads_node
+
+    wait_for "no run or watcher is left" 40 process_gone "$TEST_LOCK"
+
     echo "test-lock: ${PASS} passed, ${FAIL} failed"
     [[ ${FAIL} -eq 0 ]]
 }
@@ -207,7 +234,7 @@ case_sends_no_heartbeat() {
     wait "$a_pid"
     check "no heartbeat: the run waited for the lock" "1" "$(grep -c 'test-lock: waiting' "${dir}/err")"
     check "no heartbeat: the run had the lock" "1" "$(grep -c 'test-lock: acquired after' "${dir}/err")"
-    check "no heartbeat: the dashboard is never called" "absent" "$([[ -e "${dir}/calls" ]] && echo present || echo absent)"
+    check "no heartbeat: no heartbeat or note is posted" "absent" "$([[ -e "${dir}/calls" ]] && echo present || echo absent)"
 }
 
 case_long_hold_is_flagged_once() {
@@ -480,12 +507,30 @@ write_perl_worker() {
 }
 
 # A stand-in for bin/dashboard that records each call and whether the command had started yet.
+# `test-run` calls go to <calls>.test-run, one line each, and these files beside <calls> change how
+# one is answered: <calls>.hold delays the answer while it exists, <calls>.fail-<verb> fails the next
+# call of that verb, and <calls>.exit holds the status of every call.
 write_dashboard_stub() {
-    cat > "$1" <<STUB
-#!/usr/bin/env bash
-if [[ -e "$3" ]]; then state=running; else state=waiting; fi
-echo "\${state} \$*" >> "$2"
+    {
+        printf '#!/usr/bin/env bash\ncalls=%q\nrunning=%q\n' "$2" "$3"
+        cat <<'STUB'
+
+if [[ "$1" == test-run ]]; then
+    call="$*"
+    newline=$'\n'
+    printf '%s\n' "${call//$newline/\\n}" >> "${calls}.test-run"
+
+    while [[ -e "${calls}.hold" ]]; do sleep 0.1; done
+    if [[ -e "${calls}.fail-$2" ]]; then rm -f "${calls}.fail-$2"; exit 1; fi
+    [[ ! -e "${calls}.exit" ]] || exit "$(cat "${calls}.exit")"
+    exit 0
+fi
+
+if [[ -e "$running" ]]; then state=running; else state=waiting; fi
+echo "${state} $*" >> "$calls"
 STUB
+    } > "$1"
+
     chmod +x "$1"
 }
 
@@ -650,6 +695,430 @@ case_run_without_agent_records_nothing() {
     check "no --agent: the mailbox is never called" "absent" "$([[ -e "${dir}/log" ]] && echo present || echo absent)"
 }
 
+# Runs test-lock as session sess-board, its board calls going to <dir>/calls.test-run. It runs from
+# $2, a path to test-lock, so a case can find the processes of its own run.
+board_run() {
+    local dir="$1" test_lock="$2"
+    shift 2
+
+    CLAUDE_CODE_SESSION_ID=sess-board TEST_LOCK_DASHBOARD="${dir}/dashboard" TEST_LOCK_ROOT="$dir" "$test_lock" "$@"
+}
+
+# A case's own directory, with its board stub and its own path to test-lock.
+board_case() {
+    mkdir -p "$1"
+    write_dashboard_stub "${1}/dashboard" "${1}/calls" "${1}/never"
+    ln -s "$TEST_LOCK" "${1}/test-lock-under-watch"
+}
+
+# The recorded `test-run` calls with the run key and the times made steady, and the pid left out.
+run_calls() {
+    sed -E 's/ --run-pid [0-9]+//; s/--run sess-board-[0-9]+-[0-9]+/--run KEY/; s/(--(joined|started)-at) [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z/\1 TIME/g' "${1}/calls.test-run"
+}
+
+# has_calls <dir> <verb> <count>
+has_calls() {
+    [[ -f "${1}/calls.test-run" ]] && (($(grep -c "^test-run ${2} " "${1}/calls.test-run") >= $3))
+}
+
+pipes_left() {
+    ls "${1}/${LOCK_DIR_NAME}" | grep -c '^board-'
+}
+
+# The run's watcher is gone too, since it runs from the same path.
+wait_for_watcher_gone() {
+    wait_for "$1: no process of the run is left" 30 process_gone "${2}/test-lock-under-watch"
+}
+
+case_board_follows_a_waiting_run() {
+    local dir="${TMP_ROOT}/board-waiting" a_pid b_pid
+    board_case "$dir"
+
+    TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- sh -c "$UNTIL_FILE" _ "${dir}/release-a" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+    wait_for "board waiting: holder started" 30 test -s "${dir}/${LOCK_DIR_NAME}/holder" || return
+
+    board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release-b" 2>/dev/null &
+    b_pid=$!
+    track "$b_pid"
+
+    wait_for "board waiting: the waiting run joins" 30 has_calls "$dir" join 1
+    check "board waiting: no start before the run has the lock" "1" "$(wc -l < "${dir}/calls.test-run" | tr -d ' ')"
+
+    touch "${dir}/release-a"
+    wait_for "board waiting: the run starts" 30 has_calls "$dir" start 1
+
+    touch "${dir}/release-b"
+    wait "$a_pid"
+    wait "$b_pid"
+    wait_for "board waiting: the run finishes" 30 has_calls "$dir" finish 1
+    wait_for_watcher_gone "board waiting" "$dir"
+
+    printf 'test-run join --run KEY --joined-at TIME --command=sh -c %s _ %s\ntest-run start --run KEY --started-at TIME\ntest-run finish --run KEY\n' "$UNTIL_FILE" "${dir}/release-b" > "${dir}/runs.expected"
+    run_calls "$dir" > "${dir}/runs"
+    same_bytes "board waiting: join, start and finish, in that order" "${dir}/runs.expected" "${dir}/runs"
+
+    check "board waiting: every call names the same run" "1" "$(awk '{ print $4 }' "${dir}/calls.test-run" | sort -u | wc -l | tr -d ' ')"
+    check "board waiting: no board- pipe is left" "0" "$(pipes_left "$dir")"
+}
+
+case_board_joins_a_run_that_has_the_lock() {
+    local dir="${TMP_ROOT}/board-free" a_pid
+    board_case "$dir"
+
+    board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "board free: the run joins" 30 has_calls "$dir" join 1
+
+    touch "${dir}/release"
+    wait "$a_pid"
+    wait_for_watcher_gone "board free" "$dir"
+
+    printf 'test-run join --run KEY --joined-at TIME --command=sh -c %s _ %s --started-at TIME\ntest-run finish --run KEY\n' "$UNTIL_FILE" "${dir}/release" > "${dir}/runs.expected"
+    run_calls "$dir" > "${dir}/runs"
+    same_bytes "board free: joins with the start time and sends no start" "${dir}/runs.expected" "${dir}/runs"
+}
+
+case_board_never_sees_a_short_run() {
+    local dir="${TMP_ROOT}/board-short"
+    board_case "$dir"
+
+    board_run "$dir" "${dir}/test-lock-under-watch" -- true 2>/dev/null
+    wait_for_watcher_gone "board short" "$dir"
+
+    check "board short: a run over at once is never sent" "absent" "$([[ -e "${dir}/calls.test-run" ]] && echo present || echo absent)"
+    check "board short: no board- pipe is left" "0" "$(pipes_left "$dir")"
+}
+
+# SIGKILL to test-lock alone while its command keeps running, then to its whole process group, then
+# to it and every process that descends from it, as a stopped background command does, then to a run
+# that is still waiting for the lock. The watcher must be in neither the group nor the descendants.
+case_board_finishes_a_killed_run() {
+    local target dir a_pid holder_pid
+    for target in process group tree waiting; do
+        dir="${TMP_ROOT}/board-killed-${target}"
+        board_case "$dir"
+        write_worker "${dir}/worker.sh" "${dir}/started"
+
+        if [[ "$target" == waiting ]]; then
+            TEST_LOCK_ROOT="$dir" "$TEST_LOCK" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null &
+            holder_pid=$!
+            track "$holder_pid"
+            wait_for "board killed ${target}: holder started" 30 test -s "${dir}/${LOCK_DIR_NAME}/holder" || continue
+        fi
+
+        perl -e 'setpgrp(0, 0); exec @ARGV' env CLAUDE_CODE_SESSION_ID=sess-board TEST_LOCK_DASHBOARD="${dir}/dashboard" \
+            TEST_LOCK_ROOT="$dir" "${dir}/test-lock-under-watch" -- "${dir}/worker.sh" 2>/dev/null &
+        a_pid=$!
+        track "$a_pid"
+
+        wait_for "board killed ${target}: the run joins" 30 has_calls "$dir" join 1 || continue
+
+        if [[ "$target" == group ]]; then
+            kill -KILL -- "-${a_pid}"
+        elif [[ "$target" == tree ]]; then
+            kill -KILL $(process_tree "$a_pid")
+        else
+            kill -KILL "$a_pid"
+        fi
+        wait "$a_pid" 2>/dev/null
+
+        wait_for "board killed ${target}: the run finishes on the board" 15 has_calls "$dir" finish 1
+
+        if [[ "$target" == tree ]]; then
+            wait_for "board killed ${target}: the command died with it" 15 process_gone "${dir}/worker.sh"
+        fi
+        if [[ "$target" == process ]]; then
+            check "board killed ${target}: the command is still running" "yes" \
+                "$(pgrep -f -- "${dir}/worker.sh" >/dev/null && echo yes || echo no)"
+        fi
+        if [[ "$target" == waiting ]]; then
+            touch "${dir}/release"
+            wait "$holder_pid"
+        fi
+
+        check "board killed ${target}: no board- pipe is left" "0" "$(pipes_left "$dir")"
+    done
+}
+
+case_slow_board_does_not_keep_the_lock() {
+    local dir="${TMP_ROOT}/board-slow-lock" a_pid
+    board_case "$dir"
+    touch "${dir}/calls.hold"
+
+    board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "slow board: the watcher is held in a call" 30 has_calls "$dir" join 1
+
+    touch "${dir}/release"
+    wait "$a_pid"
+
+    check "slow board: the lock is free as soon as test-lock exits" "free" "$(TEST_LOCK_ROOT="$dir" "$TEST_LOCK" status)"
+
+    rm "${dir}/calls.hold"
+    wait_for_watcher_gone "slow board lock" "$dir"
+}
+
+# Descriptor 3 stands for the others up to 9 that a caller passes down.
+case_slow_board_does_not_keep_the_output_open() {
+    local dir="${TMP_ROOT}/board-slow-pipe"
+    board_case "$dir"
+    touch "${dir}/calls.hold"
+
+    (board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>&1 3>&1 | cat > "${dir}/out"; touch "${dir}/eof") &
+    track "$!"
+
+    wait_for "slow board: the watcher is held in a call" 30 has_calls "$dir" join 1
+
+    touch "${dir}/release"
+    wait_for "slow board: a reader of the run's output gets end of file" 15 test -e "${dir}/eof"
+
+    rm "${dir}/calls.hold"
+    wait_for_watcher_gone "slow board output" "$dir"
+}
+
+case_no_board_stops_the_watcher() {
+    local dir="${TMP_ROOT}/board-none" rc
+    board_case "$dir"
+    echo 3 > "${dir}/calls.exit"
+
+    board_run "$dir" "${dir}/test-lock-under-watch" -- sleep 6 >"${dir}/out" 2>"${dir}/err"
+    rc=$?
+
+    wait_for_watcher_gone "no board" "$dir"
+
+    check "no board: exits with the command's exit code" "0" "$rc"
+    same_bytes "no board: nothing on stdout" /dev/null "${dir}/out"
+    printf 'test-lock: lock free — running\ntest-lock: released after Ns, exit 0\n' > "${dir}/err.expected"
+    normalise < "${dir}/err" > "${dir}/err.normalised"
+    same_bytes "no board: stderr is the lock's transcript alone" "${dir}/err.expected" "${dir}/err.normalised"
+    check "no board: one call, then the watcher stops" "1" "$(wc -l < "${dir}/calls.test-run" | tr -d ' ')"
+}
+
+case_failed_finish_is_sent_again() {
+    local dir="${TMP_ROOT}/board-finish-fails" a_pid
+    board_case "$dir"
+    touch "${dir}/calls.fail-finish"
+
+    board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "failed finish: the run joins" 30 has_calls "$dir" join 1
+
+    touch "${dir}/release"
+    wait "$a_pid"
+    wait_for "failed finish: it is sent again" 30 has_calls "$dir" finish 2
+    wait_for_watcher_gone "failed finish" "$dir"
+
+    check "failed finish: and not a third time" "3" "$(wc -l < "${dir}/calls.test-run" | tr -d ' ')"
+}
+
+# The second join comes after the watcher's 30 s wait before it retries.
+case_failed_seen_joins_again() {
+    local dir="${TMP_ROOT}/board-seen" a_pid
+    board_case "$dir"
+
+    TEST_LOCK_SEEN_SECONDS=1 board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "seen: a running run is seen" 30 has_calls "$dir" seen 1
+    touch "${dir}/calls.fail-seen"
+    wait_for "seen: a failed one leads to another join" 60 has_calls "$dir" join 2
+    wait_for "seen: then to another start" 30 has_calls "$dir" start 1
+
+    touch "${dir}/release"
+    wait "$a_pid"
+    wait_for_watcher_gone "seen" "$dir"
+
+    printf 'join --started-at\nseen\njoin\nstart\n' > "${dir}/verbs.expected"
+    awk '{ print $2 ($2 == "join" && /--started-at/ ? " --started-at" : "") }' "${dir}/calls.test-run" | uniq | head -4 > "${dir}/verbs"
+    same_bytes "seen: the second join carries no start time, and a start follows it" "${dir}/verbs.expected" "${dir}/verbs"
+}
+
+case_runs_that_never_queue_are_not_shown() {
+    local dir="${TMP_ROOT}/board-unqueued"
+    board_case "$dir"
+
+    # A lock directory the watcher's pipe could be made in.
+    mkdir -m 700 "${dir}/${LOCK_DIR_NAME}"
+
+    TEST_LOCK_HELD=1 board_run "$dir" "$TEST_LOCK" -- sleep 3 2>/dev/null
+    check "unqueued: the nested run ran" "0" "$?"
+    check "unqueued: a nested run sends nothing" "absent" "$([[ -e "${dir}/calls.test-run" ]] && echo present || echo absent)"
+
+    # A directory where the lock file belongs, so the lock cannot be opened but a pipe can be made.
+    mkdir "${dir}/${LOCK_DIR_NAME}/lock"
+
+    board_run "$dir" "$TEST_LOCK" -- sleep 3 2>/dev/null
+    check "unqueued: the run without the lock ran" "0" "$?"
+    check "unqueued: a run without the lock sends nothing" "absent" "$([[ -e "${dir}/calls.test-run" ]] && echo present || echo absent)"
+
+    rmdir "${dir}/${LOCK_DIR_NAME}/lock"
+    make_mailbox_stub "$dir"
+
+    CLAUDE_CODE_SESSION_ID=sess-board TEST_LOCK_DASHBOARD="${dir}/dashboard" TEST_LOCK_ROOT="$dir" STUB_LOG="${dir}/log" \
+        TEST_LOCK_MAILBOX="${dir}/mailbox-stub" "$AGENT_RUN" --agent aimpl-1 -- sleep 3 2>/dev/null
+    check "unqueued: the agent-run run ran" "0" "$?"
+    check "unqueued: an agent-run run sends nothing" "absent" "$([[ -e "${dir}/calls.test-run" ]] && echo present || echo absent)"
+}
+
+# A flock on PATH that finds the lock held, then fails to wait after the run has joined.
+case_run_that_loses_its_wait_leaves_the_line() {
+    local dir="${TMP_ROOT}/board-lost-wait" a_pid
+    board_case "$dir"
+    mkdir -p "${dir}/bin"
+    printf '#!/bin/sh\n[ "$1" = -n ] && exit 1\nwhile [ ! -e "%s" ]; do sleep 0.1; done\nexit 1\n' "${dir}/fail-wait" > "${dir}/bin/flock"
+    chmod +x "${dir}/bin/flock"
+
+    PATH="${dir}/bin:${PATH}" board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "lost wait: the waiting run joins" 30 has_calls "$dir" join 1
+
+    touch "${dir}/fail-wait"
+    wait_for "lost wait: the run finishes on the board while its command runs" 30 has_calls "$dir" finish 1
+
+    touch "${dir}/release"
+    wait "$a_pid"
+    wait_for_watcher_gone "lost wait" "$dir"
+
+    printf 'test-run join --run KEY --joined-at TIME --command=sh -c %s _ %s\ntest-run finish --run KEY\n' "$UNTIL_FILE" "${dir}/release" > "${dir}/runs.expected"
+    run_calls "$dir" > "${dir}/runs"
+    same_bytes "lost wait: the run leaves the line" "${dir}/runs.expected" "${dir}/runs"
+}
+
+# A command that holds a line break goes as a token of its own.
+case_board_gets_the_agent_and_a_command_of_two_lines() {
+    local dir="${TMP_ROOT}/board-agent" a_pid
+    board_case "$dir"
+    make_mailbox_stub "$dir"
+
+    STUB_LOG="${dir}/log" TEST_LOCK_MAILBOX="${dir}/mailbox-stub" \
+        board_run "$dir" "${dir}/test-lock-under-watch" --agent aimpl-1 -- bash -c "${UNTIL_FILE}"$'\ntrue' _ "${dir}/release" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "agent: the run joins" 30 has_calls "$dir" join 1
+
+    touch "${dir}/release"
+    wait "$a_pid"
+    wait_for_watcher_gone "agent" "$dir"
+
+    printf 'test-run join --run KEY --joined-at TIME --command bash -c %s\\ntrue _ %s --agent aimpl-1 --started-at TIME\ntest-run finish --run KEY\n' \
+        "$UNTIL_FILE" "${dir}/release" > "${dir}/runs.expected"
+    run_calls "$dir" > "${dir}/runs"
+    same_bytes "agent: join carries the agent and the whole command" "${dir}/runs.expected" "${dir}/runs"
+}
+
+case_bad_seen_setting_is_ignored() {
+    local value dir a_pid rc
+    for value in 0 abc; do
+        dir="${TMP_ROOT}/board-bad-seen-${value}"
+        board_case "$dir"
+
+        TEST_LOCK_SEEN_SECONDS="$value" board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" >"${dir}/out" 2>"${dir}/err" &
+        a_pid=$!
+        track "$a_pid"
+
+        wait_for "bad seen ${value}: the run joins" 30 has_calls "$dir" join 1
+
+        touch "${dir}/release"
+        wait "$a_pid"
+        rc=$?
+        wait_for "bad seen ${value}: the run finishes on the board" 15 has_calls "$dir" finish 1
+        wait_for_watcher_gone "bad seen ${value}" "$dir"
+
+        check "bad seen ${value}: exits with the command's exit code" "0" "$rc"
+        same_bytes "bad seen ${value}: nothing on stdout" /dev/null "${dir}/out"
+        printf 'test-lock: lock free — running\ntest-lock: released after Ns, exit 0\n' > "${dir}/err.expected"
+        normalise < "${dir}/err" > "${dir}/err.normalised"
+        same_bytes "bad seen ${value}: stderr is the lock's transcript alone" "${dir}/err.expected" "${dir}/err.normalised"
+        check "bad seen ${value}: the board hears join and finish only" "2" "$(wc -l < "${dir}/calls.test-run" | tr -d ' ')"
+    done
+}
+
+# A `read` exported into test-lock that, once the run has joined, sets the clock the watcher counts in
+# back 100 s whenever a wait ends without a line, as a wall clock set back during the wait would.
+case_clock_set_back_keeps_the_run_in_line() {
+    local dir="${TMP_ROOT}/board-clock" a_pid
+
+    board_case "$dir"
+
+    (
+        read() {
+            local rc
+
+            builtin read "$@"
+            rc=$?
+
+            ((rc == 0)) || [[ ! -e "$JOIN_RECORD" ]] || SECONDS=$((SECONDS - 100))
+
+            return "$rc"
+        }
+        export -f read
+
+        JOIN_RECORD="${dir}/calls.test-run" TEST_LOCK_SEEN_SECONDS=1 \
+            board_run "$dir" "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null
+    ) &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "clock set back: the live run joins" 30 has_calls "$dir" join 1
+    wait_for "clock set back: the watcher acts on a wait that ended after the join" 30 has_calls "$dir" '[a-z]*' 2
+
+    check "clock set back: the live run is still in line" "no" "$(has_calls "$dir" finish 1 && echo yes || echo no)"
+
+    touch "${dir}/release"
+    wait "$a_pid"
+    wait_for "clock set back: the run finishes on the board" 15 has_calls "$dir" finish 1
+    wait_for_watcher_gone "clock set back" "$dir"
+
+    printf 'join\nseen\nfinish\n' > "${dir}/verbs.expected"
+    awk '{ print $2 }' "${dir}/calls.test-run" | uniq > "${dir}/verbs"
+    same_bytes "clock set back: the board hears join, seen, then finish" "${dir}/verbs.expected" "${dir}/verbs"
+}
+
+# A pane teammate with no board node of its own. The dashboard CLI is the real one, so its lead lookup
+# walks the real process tree, and the board app beneath it is a stub.
+case_board_puts_a_pane_teammates_run_on_its_leads_node() {
+    local dir="${TMP_ROOT}/board-mate" repo a_pid
+
+    repo="$(dirname "$(dirname "$TEST_LOCK")")"
+    board_case "$dir"
+    mkdir "${dir}/home"
+    HOME="${dir}/home" node --experimental-transform-types --input-type=module -e \
+        "const registry = await import(process.argv[1]); registry.upsertRegistryNode('lead-sess', { internalId: 'lead-node', externalId: 'lead-sess:lead-node', key: null, parentId: null })" \
+        "${repo}/tools/cli/src/dashboard/registry.ts" 2>/dev/null
+    printf '#!/usr/bin/env bash\necho "$*" >> %q\n' "${dir}/board-calls" > "${dir}/app"
+    # Stays the run's parent, with a command line that reads as a teammate of lead-sess.
+    printf '#!/usr/bin/env bash\nshift 8\n"$@"\nexit $?\n' > "${dir}/teammate"
+    chmod +x "${dir}/app" "${dir}/teammate"
+
+    HOME="${dir}/home" CLAUDE_CODE_SESSION_ID=sess-mate TEST_LOCK_DASHBOARD="${repo}/bin/dashboard" \
+        AI_WORKFLOW_APP_BIN="${dir}/app" TEST_LOCK_ROOT="$dir" \
+        "${dir}/teammate" --agent-id impl@team-x --agent-name impl --team-name team-x --parent-session-id lead-sess \
+        "${dir}/test-lock-under-watch" -- sh -c "$UNTIL_FILE" _ "${dir}/release" 2>/dev/null &
+    a_pid=$!
+    track "$a_pid"
+
+    wait_for "pane teammate: the run joins" 30 grep -qs '^test-run join ' "${dir}/board-calls"
+
+    check "pane teammate: it joins on the lead's node" "1" "$(grep -c -- '--session=lead-node' "${dir}/board-calls")"
+
+    touch "${dir}/release"
+    wait "$a_pid"
+    wait_for "pane teammate: the run finishes on the board" 30 grep -qs '^test-run finish ' "${dir}/board-calls"
+    wait_for_watcher_gone "pane teammate" "$dir"
+}
+
 # The CPU time a process and its children have used so far, in hundredths of a second.
 tree_cpu_centiseconds() {
     local total=0 pid t cs children
@@ -699,6 +1168,23 @@ normalise() {
 
 process_gone() {
     ! pgrep -f -- "$1" >/dev/null
+}
+
+# The pid given and every process that descends from it, found by walking parents.
+process_tree() {
+    ps -A -o pid=,ppid= | awk -v root="$1" '
+        { parent[$1] = $2 }
+
+        END {
+            for (pid in parent) {
+                for (at = pid; at != root && at in parent; at = parent[at]) {
+                }
+
+                if (at == root) {
+                    print pid
+                }
+            }
+        }'
 }
 
 wait_for() {

@@ -112,13 +112,14 @@ These are Claude Code's own settings. The workflow depends on what they do.
 
 Agents run their tests through `test-lock` (`bin/test-lock`), so that one user's agents on a machine
 take turns running tests. It is for tests only: builds, voice or video generation, installs, lint,
-type checks and dev servers run without it. It reads these:
+type checks and dev servers run without it. A session's runs show on its board's Tests page while
+they wait and run. It reads these:
 
 | Variable | What it does |
 |---|---|
 | `TEST_LOCK_ROOT` | The directory the lock is kept under, in a subdirectory private to you. Default: `/tmp`. |
 | `TEST_LOCK_LONG_SECONDS` | Seconds a run may hold the lock before `test-lock` flags it, once, on stderr, and also tries a board note when `CLAUDE_CODE_SESSION_ID` is set (on the agent's own node, a teammate's lead's node, or a node opened for an agent that has neither; a note the board refuses is reported on stderr). The run is never stopped. A positive whole number; any other value is refused with exit 2 before the command runs. Default: `3600`. |
-| `TEST_LOCK_DASHBOARD` | The `dashboard` command it posts that note with. Default: the plugin's own `bin/dashboard`. |
+| `TEST_LOCK_DASHBOARD` | The `dashboard` command it posts that note with, and shows the run on the board with while it waits and runs. Default: the plugin's own `bin/dashboard`. |
 | `TEST_LOCK_HELD` | `test-lock` sets it to `1` for the command it runs, so a `test-lock` inside that command does not wait on itself. Any non-empty value, even one that is only spaces, skips the lock, so leave it unset. |
 
 ### Renovate monitor

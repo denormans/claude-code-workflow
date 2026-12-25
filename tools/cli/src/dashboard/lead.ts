@@ -1,10 +1,11 @@
 import { parseTeammateArgv, readProcessStart, readPsOutput } from '../process-table.ts'
 
 // A teammate's Claude process is launched with the session id of the lead that spawned it on its
-// command line (`--parent-session-id`). Whatever this CLI is run by inside a teammate session (the
-// wake mod's beat, or a Bash call such as test-lock) descends from that process, so walking up the
-// process tree finds it. The id names the lead's session as of the teammate's spawn: it does not
-// follow the lead into a later session id.
+// command line (`--parent-session-id`). What a teammate session runs (the wake mod's beat, or a Bash
+// call such as test-lock) descends from that process, so walking up the process tree from it finds
+// it. test-lock's board watcher is detached from that tree, so its lookup starts from the test-lock
+// that runs it. The id names the lead's session as of the teammate's spawn: it does not follow the
+// lead into a later session id.
 
 const SESSION_ID_SHAPE = /^[A-Za-z0-9_-]+$/
 // The executable is `claude`, or a versioned install at `…/claude/versions/<version>`.
@@ -27,10 +28,15 @@ export interface ClaudeProcess {
   startedAt: number
 }
 
-// null when the process table could not be read, which is not the same as having no lead.
-export const resolveLeadSessionId = (): string | undefined | null => {
+// null when the process table could not be read, or `startPid` is given and no longer in it. Neither
+// is the same as having no lead.
+export const resolveLeadSessionId = (startPid?: number): string | undefined | null => {
   const rows = readProcessRows()
-  return rows === null ? null : findLeadSessionId(rows, process.pid)
+  if (rows === null || (startPid !== undefined && !rows.some((row) => row.pid === startPid))) {
+    return null
+  }
+
+  return findLeadSessionId(rows, startPid ?? process.pid)
 }
 
 // The teammate this process runs under: the nearest ancestor whose command line carries the teammate
