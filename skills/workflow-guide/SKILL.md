@@ -42,7 +42,7 @@ The keep-it-simple rules live in `keep-it-simple.md`, injected every session by 
 
 The full protocols live in `references/`:
 - `references/routing.md` — decision logic, dashboard session nesting, research delegation, orchestrator anti-patterns, cross-phase rules
-- `references/notification-protocol.md` — document and evidence-file hosting (Notion) + notification delivery (dashboard link; local path when no board)
+- `references/notification-protocol.md` — document and evidence-file hosting (Notion, else a Claude artifact) + notification delivery (dashboard link; local path when no board)
 - `references/diagrams.md` — how to draw diagrams in workflow docs: D2 for structure in the house style, Mermaid for sequences
 - `references/visual-design.md` — when a change summary or architecture doc needs wireframes or a visual design walkthrough video, and how to make them
 - `references/install-dependencies.md` — how to install a repo's dependencies, cited by every skill that creates a worktree, checks out or rebases a branch, or pulls main

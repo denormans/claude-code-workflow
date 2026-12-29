@@ -173,10 +173,9 @@ skipping every id-based step below (recording the id, `consume --item`, `item sh
 Leave `agentBusy` set while you wait, as for a posted question. Any other non-zero `rc_add` prints
 the same way: it is a failed post, not a hand-back.
 
-The prompt carries the PR link, preferring the Graphite URL (`app.graphite.com/github/pr/...`), and
-the evidence the user needs to decide. `link add --kind pr` is only for a PR the user is being asked
-about. A monitor node lives for days, and registering every merged PR would bury the ones that
-matter.
+The prompt carries the GitHub PR link and the evidence the user needs to decide. `link add --kind pr`
+is only for a PR the user is being asked about. A monitor node lives for days, and registering every
+merged PR would bury the ones that matter.
 
 With a board, record the printed `itemId` against the PR key (stop the monitor first, see "State file" — "Stop before
 writing"; recipe at "State file" — "Recording a PR's board item"), so a later re-emit can still find

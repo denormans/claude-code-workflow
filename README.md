@@ -61,7 +61,7 @@ None of these is required. Each one changes what the workflow does when it is pr
 | Integration | When it's configured | Without it |
 |---|---|---|
 | Jira (an Atlassian MCP server, plus any `JIRA_*` or `ATLASSIAN_*` variable) | Work is tracked on a ticket, and branches are named after it | No ticket; branches are named from a short description |
-| Notion (a Notion MCP server, plus `NOTION_PAGE_URL`) | Design docs are published to Notion | Design docs stay as local files |
+| Notion (a Notion MCP server, plus `NOTION_PAGE_URL`) | Design docs are published to Notion | Design docs are published as private Claude artifacts, or stay as local files when the session has no tool that publishes artifacts |
 | ElevenLabs (`ELEVEN_LABS_API_KEY`) | Each walkthrough video, including each architecture doc's, is narrated | The video is silent, with the narration as subtitles |
 | Your own voice (`WALKTHROUGH_CLONE_VOICE`) | The walkthrough video is narrated in a voice cloned locally from your recording, when ElevenLabs isn't configured | With `ELEVEN_LABS_API_KEY` unset, a macOS voice narrates it if `WALKTHROUGH_MAC_VOICE` is set, else Kokoro if `WALKTHROUGH_KOKORO_VOICE` is; otherwise the video is silent, with the narration as subtitles |
 | A macOS voice (`WALKTHROUGH_MAC_VOICE`) | The walkthrough video is narrated by that voice, when neither ElevenLabs nor a cloned voice is configured | With those two unset, Kokoro narrates it if `WALKTHROUGH_KOKORO_VOICE` is set; otherwise the video is silent, with the narration as subtitles |
@@ -96,7 +96,7 @@ These are Claude Code's own settings. The workflow depends on what they do.
 | Variable | What it does |
 |---|---|
 | `JIRA_*`, `ATLASSIAN_*` | Any variable whose name starts with either prefix and whose value is not blank turns Jira on. What the value says doesn't matter. Unset: no tickets. |
-| `NOTION_PAGE_URL` | The Notion page design docs are published under. Unset: design docs stay as local files. |
+| `NOTION_PAGE_URL` | The Notion page design docs are published under. Unset: design docs are published as private Claude artifacts, or stay as local files when the session has no tool that publishes artifacts. |
 | `ELEVEN_LABS_API_KEY` | ElevenLabs API key used to narrate walkthrough videos, an architecture doc's among them. Unset: a cloned voice narrates it if `WALKTHROUGH_CLONE_VOICE` is set, else a macOS voice if `WALKTHROUGH_MAC_VOICE` is set, else a Kokoro voice if `WALKTHROUGH_KOKORO_VOICE` is; otherwise the video is silent, with the narration as subtitles. |
 | `ELEVEN_LABS_VOICE_ID` | The ElevenLabs voice for that narration. Default: the voice the CLI pins. |
 | `WALKTHROUGH_CLONE_VOICE` | Path to a 10 to 40 s WAV recording of your own voice (with its transcript in a `.txt` of the same name beside it, optionally) that Qwen3-TTS clones locally to narrate the walkthrough video when `ELEVEN_LABS_API_KEY` is unset. Clone only a voice you have the speaker's consent to use. Needs [uv](https://docs.astral.sh/uv/) and ffmpeg. Runs on MLX on Apple Silicon and on PyTorch elsewhere (CUDA when there is a GPU). The first narrated run downloads the model, Whisper and their packages, several GB; later runs reuse them. How to record the clip: `skills/walkthrough-video/references/voice.md`. |

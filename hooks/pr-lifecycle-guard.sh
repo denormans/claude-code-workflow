@@ -781,7 +781,7 @@ The PR Lifecycle skill handles:
   - Final build verification
   - Branch push
   - Draft PR creation
-  - Graphite link
+  - GitHub link on the board
   - PR watch (the session is woken on CI failures and review comments)
   - Feedback loops until merge
 

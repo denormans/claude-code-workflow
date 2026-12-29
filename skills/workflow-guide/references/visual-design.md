@@ -52,8 +52,8 @@ not how the system is built.
 3. Save the video beside the doc as `<doc-basename>.visual-design.mp4`, and embed it on its own line
    at the top of the Visual Design section:
    `![Visual design walkthrough](<doc-basename>.visual-design.mp4)`. Hosting turns that line into a
-   Notion video (`notification-protocol.md` §Phase 1). Keep the file within 20 MiB, the most
-   hosting uploads.
+   video on the page, or a line saying why the host cannot carry it (`notification-protocol.md`
+   §Phase 1). Keep the file within 20 MiB, the most Notion takes.
 4. When a revision changes a screen or an interaction the video shows, make the video again before
    hosting the doc again.
 

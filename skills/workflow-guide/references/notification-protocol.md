@@ -1,8 +1,8 @@
 # Notification Protocol — Document Hosting + Delivery
 
-This file is the single authoritative statement of the "opening for review" flow every design-doc-producing skill uses: host the document in Notion, then notify the user. It is also the authority for hosting any other local file a review cites as evidence (§Evidence files). Consumer skills keep only their parameters here — do not re-copy this text into a skill file.
+This file is the single authoritative statement of the "opening for review" flow every design-doc-producing skill uses: host the document, then notify the user. It is also the authority for hosting any other local file a review cites as evidence (§Evidence files). Consumer skills keep only their parameters here — do not re-copy this text into a skill file.
 
-This process runs in three steps: **(0) validate** every fenced `mermaid` block and **render** every fenced `d2` block in the document, then **(1) host** it in Notion, then **(2) notify** the user.
+This process runs in three steps: **(0) validate** every fenced `mermaid` block and **render** every fenced `d2` block in the document, then **(1) host** it, then **(2) notify** the user.
 
 ## Parameters by doc type
 
@@ -43,15 +43,24 @@ render-diagrams --file "docs/plans/YYYY-MM-DD-<topic>-<suffix>"
   Re-run until both exit 0 **before** hosting or notifying.
   **Do not host or notify a document with a failing diagram.**
 
-This step runs regardless of whether Notion is configured — it guards the local file the user
-reviews whether or not it is hosted in Notion. How to write the diagrams themselves:
+This step runs wherever the document is hosted — it guards the local file the user
+reviews whether or not it is hosted. How to write the diagrams themselves:
 `diagrams.md` in this directory.
 
-## Phase 1 — Document hosting (Notion)
+## Phase 1 — Document hosting
 
-Use the saved `notion` state from the parsed `check-tools` result to determine Notion intent.
+Take the first row that applies. `notion` is its saved state from the parsed `check-tools` result.
 
-If `notion` is `configured`:
+| `notion` | The session has a tool that publishes artifacts | Host |
+|---|---|---|
+| `configured` | either way | Notion (§Host in Notion) |
+| `unconfigured` | yes | A Claude artifact (§Host as an artifact) |
+| `unconfigured` | no | None. The document stays local, and Phase 2 gives the user its path. |
+
+A tool that publishes artifacts is one such as the `claude-artifacts` MCP server's `publish_files`,
+or a built-in `Artifact` tool. Search the deferred tools before deciding there is none.
+
+### Host in Notion
 
 1. Check the local file for YAML frontmatter containing `notion-page-id` — or the legacy
    `notion_page_id`. Both spellings mean the same thing; read whichever one is present.
@@ -84,28 +93,73 @@ runs as a plugin skill in every repo, so plan docs carrying the old key exist fa
 repo's `docs/plans/` and were deliberately not migrated (FLOW-189). Dropping the legacy read would
 make every one of those documents create a *duplicate* Notion page instead of updating in place.
 
-If `notion` is `unconfigured`: skip hosting. The document remains local; notification delivery (Phase 2) will surface the local path in-session (it is never opened automatically).
+### Host as an artifact
 
-**Dashboard (required when the board is present; no-ops only if the CLI is absent):** If a Notion page URL was saved above, register it as a link using this doc type's `--kind`/`--label` from the parameters table:
+The local Markdown file stays the source of truth. The artifact is an HTML page made from it.
+
+1. Read the publishing tool's own guidance on pages before writing the first one in a session. It
+   says what a page may load and how to publish and republish.
+2. Write the page to `<doc-basename>.assets/index.html` from Phase 0's `hosted.md`. Carry over every
+   section in its order, with every sentence, list item, table row and code block worded as it is
+   there. Add no summary and drop nothing: layout and styling are the only things you choose. Draw
+   each `mermaid` block with a library the guidance allows.
+3. Carry each local image and video into the artifact. Every relative path in `hosted.md` resolves
+   against the source document's directory.
+   - With a tool that takes several files, publish each as a file of the artifact and load it by
+     relative path.
+   - With a tool that takes only the page, embed each image in the page as a `data:` URI. Such a
+     page carries no video.
+
+   An `.mp4` is a `<video controls>`. Stay within the tool's limits, for one file, for the page and
+   for a whole publish. Replace a file that cannot be carried with a line naming its local path and
+   saying why it is not hosted.
+4. Before publishing, compare the page with `hosted.md`, section by section. A difference stays only
+   when a step of this section, or of the skill step that hosts the document through it, requires
+   it. Fix every other one.
+5. Publish. If the document's frontmatter has `artifact-url`, publish a new version of that
+   artifact, so the link stays the same. Otherwise create one titled with the document's title, and
+   add `artifact-url: <the artifact's link>` to the frontmatter, adding a `---` block at the top if
+   there is none. If the artifact at `artifact-url` no longer exists, create a new one and replace
+   the value.
+6. Save the artifact's link for notification delivery.
+
+An artifact starts private to the account that published it. Nobody else can open the link until the
+owner shares it from the artifact's page, and the workflow cannot share it. Say so once, in-session,
+when a document is first published.
+
+After a republish, people the artifact is already shared with may keep seeing the earlier version
+until its owner moves the shared version forward on the artifact's page. When you republish a shared
+artifact, tell the user this.
+
+If publishing fails, the current version stays local and no link is saved. Phase 2 says what the
+user is given instead.
+
+**Dashboard (required when the board is present; no-ops only if the CLI is absent):** If a link was saved above, register it as a link using this doc type's `--kind`/`--label` from the parameters table:
 ```bash
 # The doc belongs on its ticket's own node: that ticket's key when it has one (the work runs as a
 # story under an epic root), else the root, which is the usual case for all four callers.
 TICKET_NODE_KEY="$(dashboard session key --ticket "<TICKET-ID>")" || exit 1
 TICKET_NODE=(--root); [ -n "$TICKET_NODE_KEY" ] && TICKET_NODE=(--key "$TICKET_NODE_KEY")
-dashboard link add --kind "<kind>" --label "<label>" --url "<notion-url>" "${TICKET_NODE[@]}"
+dashboard link add --kind "<kind>" --label "<label>" --url "<doc-url>" "${TICKET_NODE[@]}"
 ```
 
-Do NOT call `open` on the Notion URL — notification delivery (Phase 2) handles how the user is notified.
+Do NOT call `open` on the link — notification delivery (Phase 2) handles how the user is notified.
 
 ## Phase 2 — Notification delivery
 
-After the document is hosted (or kept local if Notion is unavailable), the dashboard is how the
-user is notified — the board carries the link, and the session waits. **The workflow never opens a
-document for the user** — no browser, no local app launch, no Notion launch, under any condition.
+After the document is hosted (or kept local), the dashboard is how the user is notified — the board
+carries the link, and the session waits. **The workflow never opens a document for the user** — no
+browser, no local app launch, under any condition.
+
+When the current version of the document has no link, because it was not hosted or publishing
+failed, its local path, marked as local, takes the link's place in the skill's approval prompt, in
+any other review item and in the in-session message. After a failed publish, the same entry also
+says that publishing failed and why and, when an earlier version was published, that the existing
+link shows that earlier version.
 
 ### When the board is present
 
-Phase 1 registered the hosted document as a `dashboard link` (only when a Notion URL was saved).
+Phase 1 registered the hosted document as a `dashboard link` (only when a link was saved).
 Post the question/approval item for this doc per the skill's protocol. **When that item is the
 approval**, it is an **advancement** approval: post it only once no open question could change this
 document, and otherwise hold the approval and post it as your next action when that question
@@ -116,17 +170,18 @@ what keeps the Stop hook watching — no other signal is needed.
 
 ### When there is no board (dashboard CLI absent)
 
-There is nothing to open. Tell the user in-session where the document is — the Notion URL if one was
+There is nothing to open. Tell the user in-session where the document is — its link if one was
 saved in Phase 1, otherwise the local path `docs/plans/YYYY-MM-DD-<topic>-<suffix>` — and wait for
-their feedback. Do **not** call `open`. Be ready to revise — re-save and re-sync to Notion after
-changes.
+their feedback. Do **not** call `open`. Be ready to revise — re-save and re-host after changes.
 
 ## Evidence files — hosting what a review cites
 
 A board item, approval, or in-session review that cites a local file — a screenshot, a rendered
 frame, a PDF, an HTML report, any non-document artifact — cites something the user cannot open: the
-review tool runs in a browser, and browsers refuse `file://` links. When `notion` is `configured`,
-host the file and cite the hosted page instead:
+review tool runs in a browser, and browsers refuse `file://` links. Host the file where Phase 1's
+table says a document goes, and cite the hosted page instead.
+
+**In Notion** (`notion` is `configured`):
 
 1. `notion-create-file-upload` with the file's `filename` (omit `content_type`; it is inferred from
    the extension). Then send the file in one multipart POST to the returned `upload_url`, with the
@@ -143,8 +198,18 @@ host the file and cite the hosted page instead:
 3. Cite that page's URL in the evidence, never the local path. When the evidence belongs to a board
    node rather than a single item, also `dashboard link add` it there.
 
-If `notion` is `unconfigured`, nothing is hosted: cite the local path, in the board item and in-session, and say it is local.
 If a configured upload or page call fails, stop and report Notion as broken — do not fall back to the
 local path.
+
+**As an artifact** (`notion` is `unconfigured` and the session has a tool that publishes artifacts):
+publish one artifact titled for the item it supports, and cite its link as the Notion steps cite a
+page. Read the tool's guidance first, as §Host as an artifact step 1 says, and carry images and
+videos as §Host as an artifact step 3 says. Several files for one item go on one artifact. An HTML
+report is published as a page of its own. Never add evidence to a design doc's artifact. A file
+that cannot be carried, or that the tool refuses, is cited by its local path instead of by a line on
+the page, saying why it is not hosted; so is any file when publishing fails. With no file left to
+carry, publish nothing.
+
+**With no host,** cite the local path, in the board item and in-session, and say it is local.
 
 **Configuration:** Set `NOTION_PAGE_URL` in `.claude/settings.local.json` under `env`.

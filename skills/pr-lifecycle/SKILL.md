@@ -543,10 +543,11 @@ description: After senior review, create a draft PR, watch the PR, handle review
    visual/UI changes, put the frame showing what the change looks like now in the body: link a
    hosted copy of the frame per
    `skills/workflow-guide/references/notification-protocol.md` §Evidence files; when that section
-   hosts nothing — notion unconfigured, or the file too large — say in the body that the frame is
-   local instead of attaching its path, and otherwise follow that section's own failure handling. Do
-   not Read the image to describe it; if the body needs words about what it shows, get them from an
-   `artifact-viewer` (`skills/workflow-guide/references/routing.md` §Artifact Delegation).
+   hosts nothing, say in the body that the frame is local instead of attaching its path, and
+   otherwise follow that section's own failure handling. When the link is an artifact, say beside it
+   that the artifact is private until its owner shares it. Do not Read the image to describe it; if
+   the body needs words about what it shows, get them from an `artifact-viewer`
+   (`skills/workflow-guide/references/routing.md` §Artifact Delegation).
    **The body is a living document, not a write-once artifact** — every later push
    re-checks it against what changed; see **Keep the PR's Written Artifacts True** below.
 
@@ -554,30 +555,28 @@ description: After senior review, create a draft PR, watch the PR, handle review
 
 5. **Update process improvement notes.** If a notes file path was provided, add the PR URL to the `PR(s):` field. For multi-repo stories, append each PR URL as it's created.
 
-6. **Provide links.** Generate the Graphite link: `https://app.graphite.com/github/pr/<owner>/<repo>/<pr-number>`. **Dashboard** (required when the board is present; no-ops only if the CLI is absent): register both links, targeting whichever node step 1 actually entered:
+6. **Provide the link.** **Dashboard** (required when the board is present; no-ops only if the CLI is absent): register the GitHub link, targeting whichever node step 1 actually entered:
    ```bash
    # Single-PR case — the ticket's own node, looked up exactly as step 1 did (root when empty). A
-   # literal --root here puts an epic story's PR links on the epic's node.
+   # literal --root here puts an epic story's PR link on the epic's node.
    TICKET_NODE_KEY="$(dashboard session key --ticket "<TICKET-ID>")" || exit 1
    TICKET_NODE=(--root); [ -n "$TICKET_NODE_KEY" ] && TICKET_NODE=(--key "$TICKET_NODE_KEY")
    dashboard link add --kind pr --label GitHub --url "<github-pr-url>" "${TICKET_NODE[@]}"
-   dashboard link add --kind pr --label Graphite --url "<graphite-url>" "${TICKET_NODE[@]}"
    ```
    ```bash
    # Multi-PR case (step 1's Additional block also ran) — this PR's node is the branch-level child
    # that block minted, not the ticket root; --key names it the same way that enter did. With no
-   # ticket that child's key is "<branch-name>-<repo-name>" (step 1): use it for --key in both.
+   # ticket that child's key is "<branch-name>-<repo-name>" (step 1): use it for --key.
    dashboard link add --kind pr --label GitHub --url "<github-pr-url>" --key "<branch-name>"
-   dashboard link add --kind pr --label Graphite --url "<graphite-url>" --key "<branch-name>"
    ```
 
-7. **Notification.** The GitHub and Graphite links registered in step 6 are the notification — the board carries them, and the session waits. Tell the user in-session that the PR is up for their bookmarking; do NOT call `open` to open browser tabs. Full rationale: `references/pr-lifecycle-reference.md` §Notification.
+7. **Notification.** The GitHub link registered in step 6 is the notification — the board carries it, and the session waits. Tell the user in-session that the PR is up for their bookmarking; do NOT call `open` to open browser tabs. Full rationale: `references/pr-lifecycle-reference.md` §Notification.
 
 8. **Watch the PR (MANDATORY):**
    ```bash
    pr-monitor --pr "<pr-number>" --repo "<owner/repo>"
    ```
-   Run it as an ordinary foreground `Bash` command: it registers the PR with this session and returns at once, leaving no process running. The wake mod's check (`mailbox check`) polls the watched PRs every 3 minutes while the session is idle (it polls as many PRs as fit its time budget, least recently polled first, and the rest wait for the next check), and a change (CI failure, new review threads, merge, or close) wakes you with a `[pr-monitor] changes detected on <owner/repo>#<pr>` entry. Registering again is harmless. **Initial notification timing:** the Graphite/GitHub links registered in step 6 are informational (let the user bookmark the PR). The "ready for review" notification with actionable context waits until CI passes (`MERGE_READY` below) — don't ping the user to look at a PR that's still running CI.
+   Run it as an ordinary foreground `Bash` command: it registers the PR with this session and returns at once, leaving no process running. The wake mod's check (`mailbox check`) polls the watched PRs every 3 minutes while the session is idle (it polls as many PRs as fit its time budget, least recently polled first, and the rest wait for the next check), and a change (CI failure, new review threads, merge, or close) wakes you with a `[pr-monitor] changes detected on <owner/repo>#<pr>` entry. Registering again is harmless. **Initial notification timing:** the GitHub link registered in step 6 is informational (lets the user bookmark the PR). The "ready for review" notification with actionable context waits until CI passes (`MERGE_READY` below) — don't ping the user to look at a PR that's still running CI.
 
 9. **Handle monitor events.** **Resolve a still-open "ready" item first if anything has invalidated it** — *before* handling the event below. Invalidation covers both directions in time, not just newly-arriving events, and splits into two kinds that take **different** actions:
    - **A new monitor event** — a CI failure, a new review thread, a merge conflict, or a freshly pushed commit needing re-review: post a new HOLD board item (see the **Board Triggers** section's HOLD rule) and, when the still-open ready item is a merge item, withdraw it as the HOLD update rule says. When the event being handled is itself `MERGE_READY`, post no HOLD for a head change as such; every HOLD already open is judged by its cause in that handler, on a new head or the same one.
@@ -1194,7 +1193,7 @@ Never let a stale "ready" item stand once you know the PR is no longer mergeable
 A PR's write-ups are living documents, not write-once artifacts. **Before every push of new commits to an already-open PR**, re-read them against what those commits actually changed and correct whatever is now false:
 
 - **The PR description** — round-trip through a *private* temp file, never a shell string (a PR body is full of backticks and `$`, which a double-quoted bash string command-substitutes and expands). Create the file with `umask 077; mktemp` and use the literal path it prints — carry that path across the steps as a literal, not a shell variable, because the read, your edit, and the write-back are separate Bash calls and shell state does not persist between them. Read with `gh pr view "<pr-number>" --repo "<owner/repo>" --json body --jq .body > "<tmpfile>"`, edit `<tmpfile>`, write it back with `gh pr edit "<pr-number>" --repo "<owner/repo>" --body-file "<tmpfile>"`, then `rm -f "<tmpfile>"`. Don't use a fixed path like `/tmp/pr-body.md` — this workflow runs many PR sessions at once, so a shared name collides (one run's body overwrites another's), and a predictable path can be pre-seeded as a symlink.
-- **The design doc the work came from, when one exists** (`-2-arch.md`, `-1-bug.md`, or `-1-change.md`) — edit the local file in `docs/plans/`, re-run `skills/workflow-guide/references/notification-protocol.md` §Phase 0 so its diagrams and `hosted.md` match the edit, then re-sync its Notion page via the update path in §Phase 1 there (the file's `notion-page-id` — or legacy `notion_page_id` — frontmatter → `notion-update-page` with `replace_content`). Some paths have none (`skills/team-dispatch/SKILL.md` step 4 names them: quick-change, repeat-consolidation, design-skipped); skip this bullet on those rather than editing a document that does not exist.
+- **The design doc the work came from, when one exists** (`-2-arch.md`, `-1-bug.md`, or `-1-change.md`) — edit the local file in `docs/plans/`, re-run `skills/workflow-guide/references/notification-protocol.md` §Phase 0 so its diagrams and `hosted.md` match the edit, then re-host it per §Phase 1 there, which updates the page the file's frontmatter records. Some paths have none (`skills/team-dispatch/SKILL.md` step 4 names them: quick-change, repeat-consolidation, design-skipped); skip this bullet on those rather than editing a document that does not exist.
 
 Review feedback is the usual cause: the fix a reviewer asks for is often exactly the thing that falsifies the write-up. Typical drift — an approach the body still advertises but the code abandoned, a renamed file or flag, a scope bullet that no longer holds, a screenshot of superseded UI, an Out of Scope line in the design doc that the feedback pulled back into scope.
 

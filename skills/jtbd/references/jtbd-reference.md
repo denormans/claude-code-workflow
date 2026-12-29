@@ -95,11 +95,6 @@ Write a PRD-style document. **Keep it concise.** Use bullet points, not paragrap
 ## Problem Statement
 1-3 sentences. What job needs to be done and why.
 
-## Success Criteria
-Bullet list. Concrete, verifiable outcomes — not vague goals.
-- "Auth errors drop to <1% of login attempts"
-- NOT "Authentication is improved"
-
 ## Scope
 Bullet list of what's included.
 
@@ -108,6 +103,11 @@ Bullet list of what we're NOT doing (and why, if not obvious).
 
 ## User Impact
 1-2 sentences. Who this affects and how.
+
+## Success Criteria
+Bullet list. Concrete, verifiable outcomes — not vague goals.
+- "Auth errors drop to <1% of login attempts"
+- NOT "Authentication is improved"
 
 ## Diagrams (when helpful)
 Use diagrams to visualize the problem space — D2 for flows,
@@ -142,7 +142,7 @@ Do NOT dump the PRD into the terminal. Write it directly to file and open it for
 
 The `1` prefix ensures PRDs sort before architecture docs (`2-arch`) and implementation plans (`3-impl`) for the same topic.
 
-Tell the user the PRD is ready for review and wait for their feedback. Be ready to revise — re-save and re-open (or re-sync to Notion) after changes.
+Tell the user the PRD is ready for review and wait for their feedback. Be ready to revise — re-save and re-host after changes.
 
 ## After the PRD (chain discipline)
 

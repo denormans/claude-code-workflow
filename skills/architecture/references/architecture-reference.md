@@ -61,9 +61,10 @@ history question of the ordinary `researcher`; a premise resting on that answer 
 **Save the research doc** to `docs/plans/YYYY-MM-DD-<topic>-1-research.md`, with the PRD's date and
 topic, so it sorts after the PRD and before the architecture doc. Copy the agent's report verbatim:
 the doc is the record of what research that never saw the plan found, and an edited report is no
-longer that. Once the architecture page is hosted (SKILL.md step 4), host the research doc as its
-child page with the same Phase 0–1 preparation as any hosted doc
-(`skills/workflow-guide/references/notification-protocol.md`), and link it from the Premises section.
+longer that. Host it with the same Phase 0–1 preparation as any hosted doc
+(`skills/workflow-guide/references/notification-protocol.md`) and link it from the Premises section.
+In Notion it is a child page of the architecture page, created once that page is hosted. As an
+artifact it is one of its own, published before the architecture doc so that doc can link to it.
 
 **Write the Premises.** Each claim the design makes about today's behaviour is one row. A row from
 the research doc is `research`; one you checked yourself by reading the code, or got from the ordinary
@@ -318,4 +319,4 @@ Do NOT dump the doc into the terminal. Write it directly to file and open for re
 The `2` prefix (`docs/plans/YYYY-MM-DD-<topic>-2-arch.md`) ensures architecture docs sort after PRDs (`1-prd`) and before implementation plans (`3-impl`) for the same topic.
 
 Tell the user the architecture doc is ready for review and wait for feedback. Be ready to revise. Re-save, re-render the walkthrough when the change touches what it says
-(`walkthrough.md` §Revisions), and re-sync to Notion.
+(`walkthrough.md` §Revisions), and re-host.

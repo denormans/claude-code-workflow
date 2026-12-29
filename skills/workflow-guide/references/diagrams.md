@@ -1,7 +1,7 @@
 # Diagrams in Workflow Docs
 
 How to draw a diagram in any workflow doc: a PRD, an architecture doc, a change summary, or a bug
-summary. Hosting renders them (`notification-protocol.md` §Phase 0), so the hosted Notion page shows
+summary. Hosting renders them (`notification-protocol.md` §Phase 0), so the hosted page shows
 each one as an image in the house style.
 
 ## D2 or Mermaid
@@ -47,7 +47,7 @@ house style for that shape, so leave it out.
   below the flow with `near: bottom-center`, whose edges are drawn as straight lines. A diagram
   whose boxes are spread in several directions can't be followed. Only the top-level `direction`
   takes effect, so a container can't run a different way from the rest of the diagram.
-- **Shape.** Aim for about 4:3. That fits both a Notion page's text column and a video frame. Never
+- **Shape.** Aim for about 4:3. That fits both a hosted page's text column and a video frame. Never
   aim for it at the cost of reading order: a wide diagram that reads in one direction beats a 4:3
   one that doesn't. To shorten a long chain, split it into smaller diagrams; don't fold it into a
   grid. A walkthrough video can pan across a wider diagram and highlight one part at a time, so a

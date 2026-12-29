@@ -19,9 +19,9 @@ Manage the full lifecycle of a draft PR — from final gate verification through
 
 ## Notification
 
-The Graphite and GitHub links were already registered on the board in the links step (SKILL.md
-step 6). The board carries them — tell the user the PR is ready for review on the dashboard and
-wait. Do **NOT** open a browser tab; the workflow never opens a link for the user.
+The GitHub link was already registered on the board in the links step (SKILL.md step 6). The board
+carries it — tell the user the PR is ready for review on the dashboard and wait. Do **NOT** open a
+browser tab; the workflow never opens a link for the user.
 
 ## Event Handler Rationale
 

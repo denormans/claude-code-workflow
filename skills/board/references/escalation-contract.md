@@ -273,11 +273,10 @@ Keep the evidence block short enough to read on one screen. Evidence that does n
 linked doc or a PR comment, not in the prompt — the lede is what gets read.
 
 A local file path is not a pointer the user can open — the board runs in a browser, which refuses
-`file://` links. When Notion is configured, a screenshot, rendered frame, or other local file cited
-as evidence is hosted first and cited by its hosted URL
-(`skills/workflow-guide/references/notification-protocol.md` §Evidence files); a file too large to
-host is cited by its local path, as that section says. When Notion is not configured, cite the local
-path and say it is local, so the user knows to open it from the terminal.
+`file://` links. A screenshot, rendered frame, or other local file cited as evidence is hosted first
+and cited by its hosted URL (`skills/workflow-guide/references/notification-protocol.md` §Evidence
+files). A file that section does not host is cited by its local path: say it is local, so the user
+knows to open it from the terminal.
 
 **Plain language.** The lede and the evidence are written for someone deciding, not debugging: say
 what is being decided and what each option costs, in words a reader who has not seen the code

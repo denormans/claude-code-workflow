@@ -150,11 +150,11 @@ Keep the doc in **problem + approach** terms, not file-level detail. Exact file 
 
 ### 4. Host and notify
 
-Host in Notion, then notify — full protocol: `skills/workflow-guide/references/notification-protocol.md` (Change Summary row: `--kind prd`, `--label "Change Summary"`, suffix `1-change.md`).
+Host the doc, then notify — full protocol: `skills/workflow-guide/references/notification-protocol.md` (Change Summary row: `--kind prd`, `--label "Change Summary"`, suffix `1-change.md`).
 
 ### 5. Wait for approval
 
-Do NOT invoke Team Dispatch until the user has validated the change summary doc. Be ready to revise — re-save and re-sync after changes, exactly as PRDs, architecture docs, and bug summaries do.
+Do NOT invoke Team Dispatch until the user has validated the change summary doc. Be ready to revise — re-save and re-host after changes, exactly as PRDs, architecture docs, and bug summaries do.
 
 **Precondition (`skills/board/references/dashboard-protocol.md` §3.1):** this is an advancement approval. If an open question could change the change summary, hold the approval — wait for the answer, then post as your next action once that question resolves. That obligation is yours, not the CLI's: the guard refuses the post when it can confirm the open question, but it fails open whenever it cannot get a trustworthy count — including when the board reads fine but reports no per-type breakdown — so a post that succeeds does not mean nothing was open (§3.1).
 
@@ -164,7 +164,7 @@ Do NOT invoke Team Dispatch until the user has validated the change summary doc.
 
 Once the change summary doc is approved:
 
-When there is a ticket, first re-read a used match and run its deferred writes (routing.md's "A `use` answered after a board wait is re-read first" and "Where the user sees the match first"; hand off only once "A doc names the ticket actually used" holds), then update the Jira ticket: add a `[Change Summary](<notion-url>)` link at the top of the description (using `editJiraIssue` with `contentFormat: "markdown"`), only if a Notion page was created — the doc stays local otherwise, and the re-read and writes run regardless.
+When there is a ticket, first re-read a used match and run its deferred writes (routing.md's "A `use` answered after a board wait is re-read first" and "Where the user sees the match first"; hand off only once "A doc names the ticket actually used" holds), then update the Jira ticket: add a `[Change Summary](<doc-url>)` link at the top of the description (using `editJiraIssue` with `contentFormat: "markdown"`), only if the doc was hosted — the doc stays local otherwise, and the re-read and writes run regardless.
 
 Then run `workflow-hooks run --moment change-summary.after --ticket "<TICKET-ID>"` from the launch directory (with no ticket, drop `--ticket`) and act on its exit code per `skills/workflow-guide/references/stage-hooks.md`; a blocking failure holds the handoff until it is answered.
 

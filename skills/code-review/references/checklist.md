@@ -83,8 +83,8 @@ process-improvement notes. That directory is gitignored — so they are
 in no diff, no commit, no `check-refs` pass and no CI run, and nothing that reads git can reach
 them. The mechanical reads they do get check no sentence: `validate-mermaid` parses a design
 document's fenced `mermaid` blocks and `render-diagrams` compiles its fenced `d2` blocks before it is
-hosted (`skills/workflow-guide/references/notification-protocol.md` §Phase 0), and hosting copies
-the text as written (§Phase 1 there). This is structural rather than an oversight, and it is not a gap a
+hosted (`skills/workflow-guide/references/notification-protocol.md` §Phase 0), and hosting carries the
+text over as written (§Phase 1 there). This is structural rather than an oversight, and it is not a gap a
 wider gate would close: CI has no copy of a gitignored file to read, and a hook reading the single
 copy on one machine would be a gate whose coverage depended on whose machine ran it.
 

@@ -1,7 +1,7 @@
 # Walkthrough Videos
 
 The Architecture skill gives each architecture doc a walkthrough video at the top of its hosted
-Notion page: narrated by ElevenLabs, a macOS voice or a local Kokoro voice when one is
+page: narrated by ElevenLabs, a macOS voice or a local Kokoro voice when one is
 configured, and silent with the narration as subtitles when none is. The video tells the story of
 the work in a few minutes, so the user can review the design by watching it. The skill writes the
 script after the doc and renders it before hosting. Whenever a revision changes what the video
@@ -21,11 +21,11 @@ All of these sit beside the doc in `docs/plans/`. `<doc-basename>` is the doc's 
 | `<doc-basename>.walkthrough.mp4` | The video. |
 
 The doc's first line under its title embeds the video: `![Walkthrough](<doc-basename>.walkthrough.mp4)`.
-Hosting turns that line into a Notion video (`skills/workflow-guide/references/notification-protocol.md`
-§Phase 1).
+Hosting turns that line into a video on the page, or a line saying why the host cannot carry it
+(`skills/workflow-guide/references/notification-protocol.md` §Phase 1).
 
 `walkthrough render`'s JSON summary says `overNotionLimit: true` when the video is over 20 MiB and
-won't upload. Host the doc without the video and tell the user.
+won't upload to Notion. When the doc is hosted there, host it without the video and tell the user.
 
 ## Tell the story through the work
 
@@ -47,23 +47,31 @@ The video runs as long as the content needs. Scenes go in this order:
 
    Give a story as many scenes as that takes.
 6. **Wrap-up.** The whole design once more, and what "done" looks like. End the narration by
-   telling the viewer that all the details are in the Architecture doc in Notion, and that they can
-   leave comments there.
+   telling the viewer that all the details are in the Architecture doc, and that they can leave
+   comments there.
 
 There are no separate sections for success criteria, decisions, data or risks. Each one appears
 inside the story it belongs to.
 
 ## Host the script
 
-The user critiques the script as text, before or alongside the video. Once the architecture page is
-hosted (`skills/workflow-guide/references/notification-protocol.md` §Phase 1), host the script as a
-child page of it.
+The user critiques the script as text, before or alongside the video. Host it wherever the
+architecture doc is hosted (`skills/workflow-guide/references/notification-protocol.md` §Phase 1),
+titled `Walkthrough script — <doc title>`. When that doc stays local, so does the script.
 
-- **First time:**
-  - Create the page with `notion-create-pages`, with `parent: { page_id: "<architecture page id>" }`
-    and the title `Walkthrough script — <doc title>`.
-  - Add `walkthrough-notion-page-id: <new page id>` to the architecture doc's frontmatter.
-- **Afterwards:** update that page in place with `notion-update-page` and `command: "replace_content"`.
+- **In Notion:** a child page of the architecture page, created once that page is hosted.
+  - First time: create it with `notion-create-pages`, with
+    `parent: { page_id: "<architecture page id>" }`, and add
+    `walkthrough-notion-page-id: <new page id>` to the architecture doc's frontmatter.
+  - Afterwards: update that page in place with `notion-update-page` and
+    `command: "replace_content"`.
+- **As an artifact:** an artifact of its own, published before the architecture doc.
+  - First time: add `walkthrough-artifact-url: <the artifact's link>` to the architecture doc's
+    frontmatter.
+  - Afterwards: publish a new version of that artifact. If the artifact at
+    `walkthrough-artifact-url` no longer exists, create a new one and replace the value.
+  - When there is a `walkthrough-artifact-url`, link that artifact on the architecture page,
+    directly under the video. The local doc does not carry that link.
 
 The page lists the scenes in order. For each scene it gives:
 - the heading;
